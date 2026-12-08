@@ -7,6 +7,8 @@ import { getEnv, type HubEnv } from './core/env.js';
 import { ConfigStore, getConfigStore, type HubConfig } from './core/config.store.js';
 import { HubDatabase, getDb, type HubDatabase as HubDatabaseType } from './core/db.js';
 import { createLogger, rootLogger, type Logger } from './core/logger.js';
+import { createMcpGatewayRouter } from './modules/gateway/mcp-gateway.router.js';
+import { ToolRegistryService } from './modules/gateway/tool-registry.service.js';
 import { createOAuthRouter } from './modules/oauth/oauth.router.js';
 import { OAuthStore } from './modules/oauth/oauth.store.js';
 
@@ -55,6 +57,7 @@ export interface AppDependencies {
   configStore?: ConfigStore;
   db?: HubDatabaseType;
   oauthStore?: OAuthStore;
+  toolRegistry?: ToolRegistryService;
   logger?: Logger;
   env?: HubEnv;
   now?: () => number;
@@ -65,8 +68,10 @@ export type AppRole = 'gateway' | 'admin';
 interface ResolvedDeps {
   env: HubEnv;
   config: HubConfig;
+  getConfig: () => HubConfig;
   db: HubDatabaseType;
   oauthStore: OAuthStore;
+  toolRegistry?: ToolRegistryService;
   logger: Logger;
   configStorePath: string;
   now?: () => number;
@@ -76,10 +81,31 @@ function resolveDeps(deps: AppDependencies, role: AppRole): ResolvedDeps {
   const env = deps.env ?? getEnv();
   const store = deps.configStore ?? getConfigStore();
   const config = deps.config ?? store.cachedConfig ?? store.loadSync();
+  const getConfig = (): HubConfig =>
+    deps.config !== undefined ? deps.config : (store.cachedConfig ?? store.loadSync());
   const db = deps.db ?? getDb();
   const oauthStore = deps.oauthStore ?? new OAuthStore({ db, env, now: deps.now });
   const logger = deps.logger ?? rootLogger.child(role);
-  return { env, config, db, oauthStore, logger, configStorePath: store.configPath, now: deps.now };
+  const toolRegistry =
+    role === 'gateway'
+      ? (deps.toolRegistry ??
+        new ToolRegistryService({
+          getConfig,
+          env,
+          logger: logger.child('tools'),
+        }))
+      : deps.toolRegistry;
+  return {
+    env,
+    config,
+    getConfig,
+    db,
+    oauthStore,
+    toolRegistry,
+    logger,
+    configStorePath: store.configPath,
+    now: deps.now,
+  };
 }
 
 function applyCommonMiddleware(app: Express): void {
@@ -94,8 +120,31 @@ function jsonNotFound(_req: Request, res: Response): void {
 }
 
 function errorHandler(logger: Logger) {
-  return (error: unknown, _req: Request, res: Response, _next: NextFunction): void => {
+  return (error: unknown, req: Request, res: Response, _next: NextFunction): void => {
     const message = error instanceof Error ? error.message : String(error);
+    const status =
+      typeof error === 'object' && error !== null && 'status' in error
+        ? (error as { status?: unknown }).status
+        : undefined;
+    const type =
+      typeof error === 'object' && error !== null && 'type' in error
+        ? (error as { type?: unknown }).type
+        : undefined;
+
+    if (status === 400 && type === 'entity.parse.failed') {
+      if (res.headersSent) return;
+      if (req.path === '/mcp' || req.path.startsWith('/mcp/')) {
+        res.status(400).json({
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: -32700, message: 'Parse error: invalid JSON' },
+        });
+        return;
+      }
+      res.status(400).json({ error: 'invalid_json', message });
+      return;
+    }
+
     logger.error('unhandled request error', { error });
     if (res.headersSent) return;
     res.status(500).json({ error: 'internal_error', message });
@@ -150,6 +199,16 @@ export function createGatewayApp(deps: AppDependencies = {}): Express {
       env: resolved.env,
       logger: resolved.logger,
       now: resolved.now,
+    }),
+  );
+
+  app.use(
+    '/mcp',
+    createMcpGatewayRouter({
+      oauthStore: resolved.oauthStore,
+      toolRegistry: resolved.toolRegistry!,
+      env: resolved.env,
+      logger: resolved.logger,
     }),
   );
 
@@ -231,13 +290,40 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
   const env = options.env ?? getEnv();
   const configStore = options.configStore ?? new ConfigStore({ configPath: env.configPath });
   await configStore.ensureInitialized();
-  const config = options.config ?? (await configStore.load());
+  await configStore.load();
   const db = options.db ?? new HubDatabase({ dbPath: env.dbPath });
   const oauthStore = options.oauthStore ?? new OAuthStore({ db, env });
   const logger = (options.logger ?? rootLogger).child('bootstrap');
+  const getConfig = (): HubConfig =>
+    options.config !== undefined
+      ? options.config
+      : (configStore.cachedConfig ?? configStore.loadSync());
+  const toolRegistry =
+    options.toolRegistry ??
+    new ToolRegistryService({
+      getConfig,
+      env,
+      logger: logger.child('tools'),
+    });
 
-  const gatewayApp = createGatewayApp({ env, config, configStore, db, oauthStore, logger });
-  const adminApp = createAdminApp({ env, config, configStore, db, oauthStore, logger });
+  const gatewayApp = createGatewayApp({
+    env,
+    ...(options.config !== undefined ? { config: options.config } : {}),
+    configStore,
+    db,
+    oauthStore,
+    toolRegistry,
+    logger,
+  });
+  const adminApp = createAdminApp({
+    env,
+    ...(options.config !== undefined ? { config: options.config } : {}),
+    configStore,
+    db,
+    oauthStore,
+    toolRegistry,
+    logger,
+  });
 
   const gatewayHost = options.gatewayHost ?? '127.0.0.1';
   const adminHost = options.adminHost ?? '127.0.0.1';
@@ -267,6 +353,7 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
     stopped = true;
     logger.info('shutting down');
     await Promise.all([closeServer(gatewayServer), closeServer(adminServer)]);
+    await toolRegistry.dispose();
     db.close();
     logger.info('shutdown complete');
   };
