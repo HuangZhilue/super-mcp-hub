@@ -73,7 +73,7 @@ export interface SkillsServiceOptions {
   logger?: Logger;
 }
 
-interface ParsedFrontmatter {
+export interface ParsedFrontmatter {
   name?: string;
   description?: string;
   tags: string[];
@@ -109,7 +109,7 @@ function inferDescriptionFromBody(body: string): string {
   return '';
 }
 
-function parseMarkdownFrontmatter(rawText: string): ParsedFrontmatter {
+export function parseMarkdownFrontmatter(rawText: string): ParsedFrontmatter {
   const text = stripBom(rawText);
   const match = text.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n([\s\S]*))?$/);
   if (!match) {
