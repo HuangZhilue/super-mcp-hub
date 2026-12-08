@@ -357,21 +357,16 @@ export class ReviewService {
     const config = this.getConfig();
 
     let repoPath: string;
-    let paths: string[] = [];
+    let stagePaths: string[] = [];
 
     if (row.source === 'git_diff') {
       repoPath = this.guardPath(
         row.repo_path ?? (typeof meta.repoPath === 'string' ? meta.repoPath : ''),
       );
-          // Stage only the paths this snapshot actually describes, so unrelated
-          // worktree edits made after the review was created are never swept in.
-          const touched = extractDiffPaths(row.diff_text);
-          const stagePaths = touched.length > 0 ? touched : ['.'];
-          const stage = await execGit(repoPath, ['add', '--', ...stagePaths]);
-      if (stage.code !== 0) {
-        throw new ReviewError('git', 500, `git add failed: ${redactText(stage.stderr.trim())}`);
-      }
-          paths = stagePaths;
+      // Stage only the paths this snapshot actually describes, so unrelated
+      // worktree edits made after the review was created are never swept in.
+      const touched = extractDiffPaths(row.diff_text);
+      stagePaths = touched.length > 0 ? touched : ['.'];
     } else {
       if (!row.file_path) {
         throw new ReviewError('conflict', 409, 'Review snapshot has no target file to commit');
@@ -391,13 +386,10 @@ export class ReviewService {
       }
       repoPath = this.guardPath(repo);
       const rel = path.relative(repoPath, filePath).replace(/\\/g, '/');
-      const stage = await execGit(repoPath, ['add', '--', rel]);
-      if (stage.code !== 0) {
-        throw new ReviewError('git', 500, `git add failed: ${redactText(stage.stderr.trim())}`);
-      }
-      paths = [rel];
+      stagePaths = [rel];
     }
 
+    // Check protectedBranches BEFORE mutating the git index with `git add`.
     const branchRes = await execGit(repoPath, ['rev-parse', '--abbrev-ref', 'HEAD']);
     const branch = branchRes.code === 0 ? branchRes.stdout.trim() : 'HEAD';
     if (config.protectedBranches.includes(branch)) {
@@ -407,6 +399,12 @@ export class ReviewService {
         `Blocked: direct commits to protected branch "${branch}" are forbidden; switch to a feature branch first`,
       );
     }
+
+    const stage = await execGit(repoPath, ['add', '--', ...stagePaths]);
+    if (stage.code !== 0) {
+      throw new ReviewError('git', 500, `git add failed: ${redactText(stage.stderr.trim())}`);
+    }
+    const paths = stagePaths;
 
     const commitArgs =
       paths.length > 0 ? ['commit', '-m', message, '--', ...paths] : ['commit', '-m', message];

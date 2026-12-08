@@ -1,4 +1,4 @@
-import { Router, type Request, type Response } from 'express';
+import { Router, type NextFunction, type Request, type Response } from 'express';
 import { z } from 'zod';
 import type { HubEnv } from '../../core/env.js';
 import { rootLogger, type Logger } from '../../core/logger.js';
@@ -95,7 +95,8 @@ export function createMcpGatewayRouter(options: McpGatewayRouterOptions): Router
     res.status(204).end();
   });
 
-  router.post('/', async (req: Request, res: Response) => {
+  router.post('/', async (req: Request, res: Response, next: NextFunction) => {
+    try {
     const body = req.body;
     if (body === null || typeof body !== 'object' || Array.isArray(body)) {
       jsonRpcError(res, 400, null, -32600, 'Invalid Request: expected a JSON-RPC 2.0 object');
@@ -203,6 +204,9 @@ export function createMcpGatewayRouter(options: McpGatewayRouterOptions): Router
     }
 
     jsonRpcError(res, 200, id, -32601, `Method not found: ${method}`);
+    } catch (error) {
+      next(error);
+    }
   });
 
   return router;

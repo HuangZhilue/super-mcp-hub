@@ -109,7 +109,15 @@ function asyncHandler(
   return (req, res) => {
     void Promise.resolve(fn(req, res)).catch((error: unknown) => {
       if (res.headersSent) return;
-      sendError(res, 500, 'internal_error', redactText(error instanceof Error ? error.message : String(error)));
+      const status =
+        typeof error === 'object' &&
+        error !== null &&
+        'status' in error &&
+        typeof (error as { status?: unknown }).status === 'number'
+          ? (error as { status: number }).status
+          : 500;
+      const code = status === 409 ? 'conflict' : status === 404 ? 'not_found' : 'internal_error';
+      sendError(res, status, code, redactText(error instanceof Error ? error.message : String(error)));
     });
   };
 }
@@ -619,7 +627,7 @@ export function createAdminRouter(options: AdminRouterOptions): Router {
       .then((next) => res.status(200).json({ deleted: name, config: next }))
       .catch((error: unknown) => {
         if (res.headersSent) return;
-        sendError(res, 500, 'internal_error', error instanceof Error ? error.message : String(error));
+        sendError(res, 500, 'internal_error', redactText(error instanceof Error ? error.message : String(error)));
       });
   });
 
@@ -674,6 +682,7 @@ export function createAdminRouter(options: AdminRouterOptions): Router {
     res.flushHeaders?.();
 
     const write = (event: string, payload: unknown): void => {
+      if (res.writableEnded || res.destroyed) return;
       res.write(`event: ${event}\n`);
       res.write(`data: ${JSON.stringify(payload)}\n\n`);
     };

@@ -21,6 +21,7 @@ const TEXT_RULES: Array<{ pattern: RegExp; replace: (match: string, ...groups: s
     replace: (_m, p1, p2, quote) => `${p1}${p2}${quote}${REDACTED}${quote}` },
   { pattern: /\bAIza[0-9A-Za-z_-]{20,}/g, replace: () => `AIza${REDACTED}` },
   { pattern: /\b(sk|ghp|gho|ghs|github_pat|xox[baprs])[-_][A-Za-z0-9_-]{16,}/g, replace: () => REDACTED },
+  { pattern: /\bsmh_(?:at|rt)_[A-Za-z0-9_-]{16,}/g, replace: () => REDACTED },
   { pattern: /(:\/\/[^:/@\s]+):([^@\s]+)@/g, replace: (_m, p1) => `${p1}:${REDACTED}@` },
 ];
 

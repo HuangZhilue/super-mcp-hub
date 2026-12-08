@@ -76,8 +76,43 @@ export interface DoctorServiceOptions {
 }
 
 const REQUIRED_NODE: [number, number] = [22, 13];
-const PUBLIC_PRM_PATH = '/.well-known/oauth-protected-resource/mcp';
+const PUBLIC_PRM_ROOT_PATH = '/.well-known/oauth-protected-resource';
+const PUBLIC_PRM_MCP_PATH = '/.well-known/oauth-protected-resource/mcp';
 const PUBLIC_RFC8414_PATH = '/.well-known/oauth-authorization-server';
+
+function isValidPrmBody(body: string | undefined): boolean {
+  if (!body) return false;
+  try {
+    const parsed = JSON.parse(body) as Record<string, unknown>;
+    if (
+      typeof parsed.resource === 'string' &&
+      Array.isArray(parsed.authorization_servers) &&
+      parsed.authorization_servers.length > 0
+    ) {
+      return true;
+    }
+  } catch {
+    /* fall through to legacy regex check */
+  }
+  return /authorization_servers|oauth/i.test(body);
+}
+
+function isValidRfc8414Body(body: string | undefined): boolean {
+  if (!body) return false;
+  try {
+    const parsed = JSON.parse(body) as Record<string, unknown>;
+    if (
+      typeof parsed.issuer === 'string' &&
+      typeof parsed.authorization_endpoint === 'string' &&
+      typeof parsed.token_endpoint === 'string'
+    ) {
+      return true;
+    }
+  } catch {
+    /* fall through */
+  }
+  return /authorization_endpoint|issuer/i.test(body);
+}
 
 function runVersionCommand(command: string, args: string[]): Promise<CommandProbe> {
   return new Promise((resolve) => {
@@ -572,14 +607,17 @@ export class DoctorService {
       }
     };
 
-    const [prm, mcpHead, rfc8414] = await Promise.all([
-      safe(`${publicUrl}${PUBLIC_PRM_PATH}`, { timeoutMs: timeout }),
+    const [prmRoot, prmMcp, mcpHead, rfc8414] = await Promise.all([
+      safe(`${publicUrl}${PUBLIC_PRM_ROOT_PATH}`, { timeoutMs: timeout }),
+      safe(`${publicUrl}${PUBLIC_PRM_MCP_PATH}`, { timeoutMs: timeout }),
       safe(`${publicUrl}/mcp`, { method: 'HEAD', timeoutMs: timeout }),
       safe(`${publicUrl}${PUBLIC_RFC8414_PATH}`, { timeoutMs: timeout }),
     ]);
 
-    const prmOk = 'status' in prm && prm.status === 200 && /oauth/i.test(prm.body ?? '');
-    const rfcOk = 'status' in rfc8414 && rfc8414.status === 200;
+    const prmRootOk = 'status' in prmRoot && prmRoot.status === 200 && isValidPrmBody(prmRoot.body);
+    const prmMcpOk = 'status' in prmMcp && prmMcp.status === 200 && isValidPrmBody(prmMcp.body);
+    const prmOk = prmRootOk && prmMcpOk;
+    const rfcOk = 'status' in rfc8414 && rfc8414.status === 200 && isValidRfc8414Body(rfc8414.body);
     const authHeader =
       'headers' in mcpHead
         ? mcpHead.headers['www-authenticate']
@@ -588,13 +626,17 @@ export class DoctorService {
     const mcpOk = 'status' in mcpHead && mcpHead.status === 401 && /Bearer/i.test(authText);
 
     const detailParts = [
-      `PRM=${'status' in prm ? prm.status : `ERR(${prm.error})`}`,
+      `PRM=${'status' in prmRoot ? prmRoot.status : `ERR(${prmRoot.error})`}`,
+      `PRM/mcp=${'status' in prmMcp ? prmMcp.status : `ERR(${prmMcp.error})`}`,
       `RFC8414=${'status' in rfc8414 ? rfc8414.status : `ERR(${rfc8414.error})`}`,
       `HEAD /mcp=${'status' in mcpHead ? mcpHead.status : `ERR(${mcpHead.error})`}`,
     ].join(' · ');
 
     const unreachable =
-      !('status' in prm) && !('status' in mcpHead) && !('status' in rfc8414);
+      !('status' in prmRoot) &&
+      !('status' in prmMcp) &&
+      !('status' in mcpHead) &&
+      !('status' in rfc8414);
 
     if (unreachable) {
       return {

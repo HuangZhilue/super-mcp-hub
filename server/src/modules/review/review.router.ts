@@ -190,7 +190,7 @@ function renderReviewPage(token: string, allowActions: boolean): string {
   .warn { color: #e3b341; }
 </style>
 </head>
-<body>
+<body data-token="${safeToken}">
 <header>
   <h1>Super MCP Hub · Diff 审阅</h1>
   <span class="pill" id="source">加载中…</span>
@@ -209,7 +209,7 @@ function renderReviewPage(token: string, allowActions: boolean): string {
 </main>
 <script>
 (() => {
-  const token = ${JSON.stringify(token)};
+  const token = document.body.dataset.token || '';
   const allowActions = ${allowActions ? 'true' : 'false'};
   const statusEl = document.getElementById('status');
   const setStatus = (text, cls) => { statusEl.textContent = text; statusEl.className = 'status ' + (cls || ''); };

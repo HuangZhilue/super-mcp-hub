@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { html as diffToHtml } from 'diff2html';
 import {
@@ -65,7 +65,11 @@ const renderedDiff = computed(() => {
       renderNothingWhenEmpty: true,
     });
   } catch (err) {
-    return `<pre class="px-3 py-3 text-xs text-bad">Diff 渲染失败：${String(err)}</pre>`;
+    const safeErr = String(err)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+    return `<pre class="px-3 py-3 text-xs text-bad">Diff 渲染失败：${safeErr}</pre>`;
   }
 });
 
@@ -166,6 +170,10 @@ onMounted(async () => {
   updateViewport();
   window.addEventListener('resize', updateViewport);
   await load();
+});
+
+onUnmounted(() => {
+  window.removeEventListener('resize', updateViewport);
 });
 </script>
 

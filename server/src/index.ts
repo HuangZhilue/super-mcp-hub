@@ -5,10 +5,10 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import { AuditService } from './core/audit.service.js';
-import { getEnv, type HubEnv } from './core/env.js';
+import { REPO_ROOT, getEnv, type HubEnv } from './core/env.js';
 import { ConfigStore, getConfigStore, type HubConfig } from './core/config.store.js';
 import { HubDatabase, getDb, type HubDatabase as HubDatabaseType } from './core/db.js';
-import { createLogger, rootLogger, type Logger } from './core/logger.js';
+import { createLogger, redactText, rootLogger, type Logger } from './core/logger.js';
 import { createAdminRouter } from './modules/admin-api/admin.router.js';
 import { DoctorService, type DoctorProbe } from './modules/doctor/doctor.service.js';
 import { createMcpGatewayRouter } from './modules/gateway/mcp-gateway.router.js';
@@ -190,7 +190,7 @@ function errorHandler(logger: Logger) {
 
     logger.error('unhandled request error', { error });
     if (res.headersSent) return;
-    res.status(500).json({ error: 'internal_error', message });
+    res.status(500).json({ error: 'internal_error', message: redactText(message) });
   };
 }
 
@@ -371,14 +371,21 @@ export function createAdminApp(deps: AppDependencies = {}): Express {
   // Phase 6 ships the Vue console into `web/dist`. When that build exists the
   // Admin port serves it (with an SPA fallback); until then the root reports
   // where the console will live instead of 404ing.
-  const webDistDir = path.resolve(path.dirname(resolved.env.configPath), '..', 'web', 'dist');
-  const hasWebConsole = (() => {
+  const configRelativeDist = path.resolve(path.dirname(resolved.env.configPath), '..', 'web', 'dist');
+  const repoDist = path.join(REPO_ROOT, 'web', 'dist');
+  const distExists = (dir: string): boolean => {
     try {
-      return fs.statSync(path.join(webDistDir, 'index.html')).isFile();
+      return fs.statSync(path.join(dir, 'index.html')).isFile();
     } catch {
       return false;
     }
-  })();
+  };
+  const webDistDir = distExists(configRelativeDist)
+    ? configRelativeDist
+    : resolved.env.nodeEnv !== 'test' && distExists(repoDist)
+      ? repoDist
+      : configRelativeDist;
+  const hasWebConsole = distExists(webDistDir);
 
   if (hasWebConsole) {
     app.use(
@@ -559,12 +566,17 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
     throw new Error(`ADMIN_PORT must bind to loopback, refusing host "${adminHost}"`);
   }
 
+  const ownedDb = options.db === undefined;
+  const ownedToolRegistry = options.toolRegistry === undefined;
+
   const gatewayServer = await listen(gatewayApp, env.gatewayPort, gatewayHost);
   let adminServer: Server;
   try {
     adminServer = await listen(adminApp, env.adminPort, adminHost);
   } catch (error) {
     await closeServer(gatewayServer);
+    if (ownedToolRegistry) await toolRegistry.dispose();
+    if (ownedDb) db.close();
     throw error;
   }
 
