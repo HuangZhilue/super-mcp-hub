@@ -58,7 +58,7 @@ export interface ToolRegistryOptions {
   auditService?: AuditService;
 }
 
-interface CatalogToolEntry extends ListedMcpTool {
+export interface CatalogToolEntry extends ListedMcpTool {
   category: 'builtin' | 'skill' | 'external';
   serverId?: string;
 }
@@ -324,6 +324,21 @@ export class ToolRegistryService {
     }
 
     return catalog;
+  }
+
+  /**
+   * Every registered built-in/skill tool, independent of the active profile.
+   * The Phase 6 exposure matrix needs the *full* catalog to render checkboxes
+   * for tools that are currently switched off.
+   */
+  listAvailableBuiltinTools(): CatalogToolEntry[] {
+    return [...this.tools.values()].map((tool) => ({
+      name: tool.name,
+      description: tool.description,
+      inputSchema: tool.inputSchema,
+      annotations: tool.annotations,
+      category: tool.name.startsWith('skill_') ? 'skill' : 'builtin',
+    }));
   }
 
   async listTools(profileName?: string): Promise<ListedMcpTool[]> {

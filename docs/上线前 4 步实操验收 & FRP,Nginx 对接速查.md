@@ -15,10 +15,14 @@ npm run doctor
 ```
 
 ### 第 2 步：在本地控制台完成首配
-浏览器打开 **`http://127.0.0.1:3334`**：
-1. 进入 **「安全策略」**：添加允许 Gemini 开发的本地项目根目录（`workspaceRoots`），确认协作模式为默认的 **「Gemini 直接修改代码 (`direct`)」**。
-2. 进入 **「本地资产扫描」**：点「立即扫描本机」，勾选你想整合进来的 Antigravity / Copilot / Hermes / LrC 等外部 MCP 和 Skills 导入。
-3. 进入 **「暴露开关矩阵」**：勾选当前 Profile 要暴露的工具（建议 `flat` 模式控制在 15–25 个；超过 30 个切 `meta` 模式），把外部只读工具顺手点亮 `readOnlyHint`。
+浏览器打开 **`http://127.0.0.1:3334`**（Vue 3 控制台由 Admin 端口托管 `web/dist`，开发期可另开
+`npm run dev --workspace web` 走 Vite 代理）：
+1. **仪表盘**：先点「一键体检 (Doctor)」确认双端口隔离、公网 HTTPS、OAuth/DCR、`git`/`rg` 与 MCP 探活全绿；顶栏可一键快切 Profile、`Flat/Meta` 与协作模式，红色按钮可「紧急吊销全部 Gemini 授权」。
+2. 进入 **「安全策略」**：添加允许 Gemini 开发的本地项目根目录（`workspaceRoots`），确认协作模式为默认的 **「Gemini 直接修改代码 (`direct`)」**。
+3. 进入 **「本地资产扫描」**：点「一键扫描」，按 Antigravity / VS Code / Copilot / Hermes / Claude / Cursor 分 Tab 勾选要导入的外部 MCP 与 Skills（含占位符的条目可先填值再导入）。
+4. 进入 **「暴露开关矩阵」**：勾选当前 Profile 要暴露的工具（建议 `flat` 模式控制在 15–25 个；超过 30 个切 `meta` 模式），外部 MCP 可展开到单 Tool 粒度并手动覆写 `readOnlyHint`。
+5. 进入 **「审计日志」**：SSE 实时查看调用记录，点开可看脱敏参数与报错详情。
+6. Diff 审阅页：`http://127.0.0.1:3334/#/review/<token>`，`diff2html` 左右分栏红绿对比（窄屏自动切统一视图），可直接提交 Commit 或一键回滚；公网访问时会自动弹出主密码二次验证。
 
 ### 第 3 步：配置 FRP + VPS Nginx（仅映射 3333，绝不映射 3334）
 

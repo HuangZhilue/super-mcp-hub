@@ -3,8 +3,26 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Super MCP Hub Vue 3 admin console (implemented in Phase 6).",
+  "description": "Super MCP Hub Vue 3 admin console + side-by-side diff reviewer.",
   "scripts": {
-    "build": "node -e \"console.log('[web] placeholder workspace: Vue 3 console arrives in Phase 6')\""
+    "dev": "vite",
+    "build": "vue-tsc --noEmit -p tsconfig.json && vite build",
+    "preview": "vite preview",
+    "typecheck": "vue-tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "diff2html": "^3.4.51",
+    "lucide-vue-next": "^0.469.0",
+    "vue": "^3.5.13",
+    "vue-router": "^4.5.0"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^5.2.1",
+    "autoprefixer": "^10.4.20",
+    "postcss": "^8.4.49",
+    "tailwindcss": "^3.4.17",
+    "typescript": "^5.9.3",
+    "vite": "^5.4.11",
+    "vue-tsc": "^2.2.0"
   }
 }

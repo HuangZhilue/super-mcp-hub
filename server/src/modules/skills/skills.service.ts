@@ -335,6 +335,52 @@ export class SkillsService {
     };
   }
 
+  /**
+   * Every registered skill (independent of the profile), so the exposure matrix
+   * can render a switch for each one. Unreadable entries are reported with the
+   * parse error instead of being silently dropped.
+   */
+  listRegisteredSkills(): Array<
+    SkillMetadata & { registered: true; enabled: boolean; error?: string }
+  > {
+    const config = this.getConfig();
+    const out: Array<SkillMetadata & { registered: true; enabled: boolean; error?: string }> = [];
+
+    for (const [skillId, entry] of Object.entries(config.skills)) {
+      const enabled = entry.enabled !== false;
+      try {
+        const loaded = this.resolveSkillEntry(skillId, entry);
+        out.push({
+          id: loaded.id,
+          name: loaded.name,
+          description: loaded.description,
+          tags: loaded.tags,
+          kind: loaded.kind,
+          mainFilePath: loaded.mainFilePath,
+          ...(loaded.skillRootDir ? { skillRootDir: loaded.skillRootDir } : {}),
+          assets: loaded.assets,
+          registered: true,
+          enabled,
+        });
+      } catch (error) {
+        out.push({
+          id: skillId,
+          name: skillId,
+          description: entry.description ?? '',
+          tags: [],
+          kind: 'file',
+          mainFilePath: path.resolve(entry.path),
+          assets: [],
+          registered: true,
+          enabled,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+
+    return out;
+  }
+
   /** Lists metadata for all registered Skills enabled in the active/given profile. */
   listSkills(profileName?: string): SkillMetadata[] {
     const config = this.getConfig();

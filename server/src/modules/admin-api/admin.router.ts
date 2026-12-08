@@ -46,6 +46,8 @@ export interface AdminRouterOptions {
   restartProcess?: () => void;
   doctorProbe?: DoctorProbe;
   skipDoctorNetwork?: boolean;
+    /** Loopback health probe override (tests inject deterministic lamp values). */
+    statusProbe?: (url: string) => Promise<number | null>;
   logger?: Logger;
   now?: () => number;
 }
@@ -67,6 +69,8 @@ const profileUpdateSchema = profileSchema
   .partial()
   .extend({
     renameTo: z.string().min(1).max(64).optional(),
+    /** `null` explicitly clears a profile-level codingMode override (inherit global). */
+    codingMode: codingModeSchema.nullable().optional(),
   })
   .passthrough();
 
@@ -114,6 +118,23 @@ function todayStart(now: number): number {
   const date = new Date(now);
   date.setHours(0, 0, 0, 0);
   return date.getTime();
+}
+
+/** Bounded loopback health probe used by the console status lamps. */
+async function probeLoopbackHealth(url: string, timeoutMs = 1_500): Promise<number | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  timer.unref?.();
+  try {
+    const res = await fetch(url, { signal: controller.signal, headers: { accept: 'application/json' } });
+    // Drain so the socket is released for keep-alive reuse.
+    await res.arrayBuffer().catch(() => undefined);
+    return res.status;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export function createAdminRouter(options: AdminRouterOptions): Router {
@@ -202,6 +223,55 @@ export function createAdminRouter(options: AdminRouterOptions): Router {
       res.status(200).json(report);
     }),
   );
+
+        /**
+         * Live topology snapshot for the console header (status lamps, profile quick
+         * switch, coding-mode badge). Every listener is probed from the loopback so
+         * an FRP/Nginx misfire shows up as `down` instead of a false green.
+         */
+        router.get(
+          '/status',
+          asyncHandler(async (_req, res) => {
+            const cfg = config();
+            const profile = cfg.profiles[cfg.activeProfile];
+            const lamp = options.statusProbe ?? ((url: string) => probeLoopbackHealth(url));
+            const [gatewayStatus, adminStatus] = await Promise.all([
+              lamp(`http://127.0.0.1:${options.env.gatewayPort}/health`),
+              lamp(`http://127.0.0.1:${options.env.adminPort}/health`),
+            ]);
+            const today = todayStart(now());
+            const calls = options.db.get<{ total: number }>(
+              `SELECT COUNT(*) AS total FROM audit_logs WHERE ts >= ? AND event = 'tools/call'`,
+              [today],
+            );
+            res.status(200).json({
+              now: now(),
+              node: process.version,
+              nodeEnv: options.env.nodeEnv,
+              ports: {
+                gateway: options.env.gatewayPort,
+                admin: options.env.adminPort,
+                gatewayStatus,
+                adminStatus,
+                publicUrl: options.env.hubPublicUrl,
+              },
+              activeProfile: cfg.activeProfile,
+              profiles: Object.entries(cfg.profiles).map(([name, item]) => ({
+                name,
+                label: item.label || name,
+                codingMode: item.codingMode ?? null,
+              })),
+              codingMode: cfg.codingMode,
+              effectiveCodingMode: profile?.codingMode ?? cfg.codingMode,
+              exposeMode: cfg.exposeMode,
+              today: { from: today, toolCalls: Number(calls?.total ?? 0) },
+              oauth: {
+                hasStaticClient: Boolean(options.env.oauthClientId),
+                dcrClients: options.oauthStore.listDcrClients().length,
+              },
+            });
+          }),
+        );
 
   /* ------------------------------------------------------------------------ */
   /* Config                                                                   */
@@ -361,10 +431,16 @@ export function createAdminRouter(options: AdminRouterOptions): Router {
       res.status(200).json({
         activeProfile: cfg.activeProfile,
         exposeMode: cfg.exposeMode,
+              codingMode: cfg.codingMode,
+              effectiveCodingMode: profile?.codingMode ?? cfg.codingMode,
         enabledBuiltinTools: profile?.enabledBuiltinTools ?? [],
         enabledMcpServers: profile?.enabledMcpServers ?? {},
         enabledSkills: profile?.enabledSkills ?? [],
         tools: catalog,
+              // Full built-in/skill catalog (including switched-off tools) so the
+              // exposure matrix can render every checkbox, not just the enabled ones.
+              availableBuiltinTools: options.toolRegistry.listAvailableBuiltinTools(),
+              allSkills: options.skillsService.listRegisteredSkills(),
         mcpServers: Object.entries(cfg.externalMcps).map(([serverId, serverCfg]) => ({
           serverId,
           ...serverCfg,
@@ -389,6 +465,40 @@ export function createAdminRouter(options: AdminRouterOptions): Router {
       res.status(result.ok ? 200 : 502).json(result);
     }),
   );
+
+    /**
+     * Per-tool inventory for one external MCP server — powers the single-tool
+     * granularity switch matrix. `?refresh=true` bypasses the tool cache.
+     */
+    router.get(
+      '/mcps/:serverId/tools',
+      asyncHandler(async (req, res) => {
+        const serverId = req.params.serverId ?? '';
+        const serverCfg = config().externalMcps[serverId];
+        if (!serverCfg) {
+          sendError(res, 404, 'not_found', `Unknown external MCP server: "${serverId}"`);
+          return;
+        }
+        try {
+          const tools = await options.mcpPool.listToolsForServer(serverId, {
+            forceRefresh: req.query.refresh === 'true',
+          });
+          res.status(200).json({
+            serverId,
+            whitelist: config().profiles[config().activeProfile]?.enabledMcpServers[serverId] ?? null,
+            annotationOverrides: serverCfg.annotationOverrides ?? {},
+            tools,
+          });
+        } catch (error) {
+          sendError(
+            res,
+            502,
+            'probe_failed',
+            redactText(error instanceof Error ? error.message : String(error)),
+          );
+        }
+      }),
+    );
 
   router.post(
     '/mcps/:serverId/restart',
@@ -470,7 +580,15 @@ export function createAdminRouter(options: AdminRouterOptions): Router {
           enabledMcpServers: {},
           enabledSkills: [],
         };
-        const merged = { ...base, ...patch } as HubConfig['profiles'][string];
+              const { codingMode: rawCodingMode, ...restPatch } = patch;
+              const merged = { ...base, ...restPatch } as HubConfig['profiles'][string];
+              // `codingMode: null` removes the profile override so it inherits the
+              // global value again — omitting the key entirely.
+              if (rawCodingMode === null) {
+                delete merged.codingMode;
+              } else if (rawCodingMode !== undefined) {
+                merged.codingMode = rawCodingMode;
+              }
         draft.profiles[target] = merged;
         if (!draft.profiles[draft.activeProfile]) {
           draft.activeProfile = target;

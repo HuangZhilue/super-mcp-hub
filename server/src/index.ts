@@ -61,6 +61,7 @@ function normalizePath(pathname: string): string {
   return collapsed.length > 1 && collapsed.endsWith('/') ? collapsed.slice(0, -1) : collapsed;
 }
 
+/** Dependencies shared by the Gateway and Admin apps. */
 export interface AppDependencies {
   config?: HubConfig;
   configStore?: ConfigStore;
@@ -74,6 +75,8 @@ export interface AppDependencies {
   reviewService?: ReviewService;
   doctorProbe?: DoctorProbe;
   skipDoctorNetwork?: boolean;
+  /** Console status-lamp probe override (tests inject deterministic values). */
+  statusProbe?: (url: string) => Promise<number | null>;
   restartProcess?: () => void;
   logger?: Logger;
   env?: HubEnv;
@@ -336,6 +339,7 @@ export function createAdminApp(deps: AppDependencies = {}): Express {
       reviewService: resolved.reviewService,
       ...(deps.doctorProbe ? { doctorProbe: deps.doctorProbe } : {}),
       ...(deps.skipDoctorNetwork !== undefined ? { skipDoctorNetwork: deps.skipDoctorNetwork } : {}),
+            ...(deps.statusProbe ? { statusProbe: deps.statusProbe } : {}),
       ...(deps.restartProcess ? { restartProcess: deps.restartProcess } : {}),
       logger: resolved.logger,
       ...(deps.now ? { now: deps.now } : {}),
@@ -395,7 +399,13 @@ export function createAdminApp(deps: AppDependencies = {}): Express {
       res.sendFile(path.join(webDistDir, 'index.html'));
     };
     app.get('/', spaFallback);
-    app.get(/^\/(?!api\/|review\/|health$).*/, spaFallback);
+        // Gateway-owned namespaces (OAuth, well-known metadata, MCP, review API,
+        // health) must never be answered by the SPA shell — they either 404 here
+        // (Admin is not their host) or are handled by their own routers above.
+        app.get(
+          /^\/(?!api\/|review\/|health$|\.well-known\/|oauth\/|mcp(?:\/|$)).*/,
+          spaFallback,
+        );
   } else {
   app.get('/', (_req, res) => {
     res.status(200).json({
