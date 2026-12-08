@@ -159,8 +159,15 @@ function findSkillMarkdownInDir(dirPath: string): string | undefined {
   try {
     const entries = fs.readdirSync(dirPath, { withFileTypes: true });
     for (const entry of entries) {
-      if (entry.isFile() && entry.name.toLowerCase() === 'skill.md') {
-        return path.join(dirPath, entry.name);
+      if (entry.name.toLowerCase() !== 'skill.md') continue;
+      const candidate = path.join(dirPath, entry.name);
+      if (entry.isFile()) return candidate;
+      if (entry.isSymbolicLink()) {
+        try {
+          if (fs.statSync(candidate).isFile()) return candidate;
+        } catch {
+          /* ignore broken symlink */
+        }
       }
     }
   } catch {

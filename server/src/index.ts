@@ -220,6 +220,9 @@ function healthPayload(role: AppRole, deps: ResolvedDeps, uptimeSec: number): Re
 export function createGatewayApp(deps: AppDependencies = {}): Express {
   const resolved = resolveDeps(deps, 'gateway');
   const app = express();
+  // Trust X-Forwarded-For from loopback proxies (VPS Nginx/OpenResty -> FRPS -> local FRPC)
+  // so audit logs and OAuth IP rate limits see the real client IP instead of 127.0.0.1.
+  app.set('trust proxy', 'loopback');
   applyCommonMiddleware(app);
 
   // Isolation guard runs before routing so nothing can slip past it.

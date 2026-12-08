@@ -518,7 +518,12 @@ describe('Phase 5 — live profile & codingMode switching', () => {
     await request(hub.admin).put('/api/admin/expose-mode').send({ exposeMode: 'meta' }).expect(200);
     const metaTools = await mcpCall(hub.gateway, bearer, 7, 'tools/list');
     const metaNames = (metaTools.body.result.tools as Array<{ name: string }>).map((t) => t.name);
-    expect(metaNames).toEqual(['hub_discover_tools', 'hub_get_tool_schema', 'hub_invoke_tool']);
+    expect(metaNames).toEqual([
+      'hub_discover_tools',
+      'hub_get_tool_schema',
+      'hub_invoke_readonly',
+      'hub_invoke_tool',
+    ]);
 
     await request(hub.admin).put('/api/admin/expose-mode').send({ exposeMode: 'flat' }).expect(200);
 

@@ -10,6 +10,7 @@ import path from 'node:path';
 
 /** Supported (and custom) source applications. */
 export type ScannerSourceApp =
+  | 'shared-agents'
   | 'antigravity'
   | 'vscode'
   | 'copilot'
@@ -62,6 +63,8 @@ export interface DiscoveredMcp {
   placeholders: PlaceholderRef[];
   /** True when an MCP with the same normalized shape is already in hub.config.json. */
   alreadyImported: boolean;
+  /** Other tools that also reference this same underlying config file via symlink/hardlink. */
+  sharedWith?: string[];
   /** Present when this specific server entry could not be normalized. */
   parseError?: string;
 }
@@ -82,6 +85,8 @@ export interface DiscoveredSkill {
   skillRootDir?: string;
   /** True when an equivalent `hub.config.json` skill entry already exists. */
   alreadyImported: boolean;
+  /** Other tools that link to this same underlying skill directory/file (e.g. via mklink). */
+  sharedWith?: string[];
   parseError?: string;
 }
 

@@ -88,8 +88,27 @@ function isBinaryBuffer(buf: Buffer): boolean {
 /* fs_list                                                                    */
 /* -------------------------------------------------------------------------- */
 
+const workspaceListSchema = z.object({});
+
+function checkIsGitRepo(dirPath: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    execFile(
+      'git',
+      ['-C', dirPath, 'rev-parse', '--is-inside-work-tree'],
+      { windowsHide: true, timeout: 4_000, maxBuffer: 64 * 1024 },
+      (error, stdout) => {
+        if (error) {
+          resolve(false);
+          return;
+        }
+        resolve(stdout.trim() === 'true');
+      },
+    );
+  });
+}
+
 const fsListSchema = z.object({
-  dirPath: z.string().min(1),
+  dirPath: z.string().optional(),
   maxDepth: z.number().int().min(1).max(10).default(2),
 });
 
@@ -637,14 +656,108 @@ export function createFileTools(
 ): RegisteredTool[] {
   const rgBinary = options.rgBinary ?? 'rg';
 
+  const workspaceListTool: RegisteredTool = {
+    name: 'workspace_list',
+    description:
+      'List all configured workspaceRoots, reporting whether each directory exists, whether it is a Git repository, and whether AGENTS.md or GEMINI.md instruction files are present.',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+    annotations: {
+      title: 'List Workspaces',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    handler: async (args) => {
+      const parsed = workspaceListSchema.safeParse(args ?? {});
+      if (!parsed.success) return errorResult(formatZodError(parsed.error));
+
+      const roots = runtime.getConfig().workspaceRoots;
+      if (roots.length === 0) {
+        return textResult(
+          JSON.stringify(
+            {
+              total: 0,
+              workspaceRoots: [],
+              hint: 'No workspaceRoots configured. Add project directories in the Admin console.',
+            },
+            null,
+            2,
+          ),
+        );
+      }
+
+      const entries = await Promise.all(
+        roots.map(async (configuredPath) => {
+          let exists = false;
+          let isGitRepo = false;
+          let hasAgentsMd = false;
+          let hasGeminiMd = false;
+          const instructionFiles: string[] = [];
+
+          try {
+            const realPath = guardWorkspacePath(runtime, configuredPath);
+            const stat = fs.statSync(realPath);
+            if (stat.isDirectory()) {
+              exists = true;
+              isGitRepo = await checkIsGitRepo(realPath);
+              for (const guide of ['AGENTS.md', 'GEMINI.md'] as const) {
+                const guidePath = path.join(realPath, guide);
+                try {
+                  if (fs.statSync(guidePath).isFile()) {
+                    if (guide === 'AGENTS.md') hasAgentsMd = true;
+                    if (guide === 'GEMINI.md') hasGeminiMd = true;
+                    instructionFiles.push(guidePath);
+                  }
+                } catch {
+                  /* guide file absent */
+                }
+              }
+            }
+          } catch {
+            exists = false;
+          }
+
+          return {
+            path: configuredPath,
+            exists,
+            isGitRepo,
+            hasAgentsMd,
+            hasGeminiMd,
+            instructionFiles,
+          };
+        }),
+      );
+
+      return textResult(
+        JSON.stringify(
+          {
+            total: entries.length,
+            workspaceRoots: entries,
+          },
+          null,
+          2,
+        ),
+      );
+    },
+  };
+
   const fsListTool: RegisteredTool = {
     name: 'fs_list',
     description:
-      'List files and subdirectories inside a workspace directory up to maxDepth (automatically ignoring node_modules, .git, and dist).',
+      'List files and subdirectories inside a workspace directory up to maxDepth (automatically ignoring node_modules, .git, and dist). If dirPath is omitted, empty, or ".", automatically uses the sole configured workspaceRoot or returns the list of configured workspaceRoots.',
     inputSchema: {
       type: 'object',
       properties: {
-        dirPath: { type: 'string', description: 'Target directory path within workspaceRoots.' },
+        dirPath: {
+          type: 'string',
+          description:
+            'Target directory path within workspaceRoots. Omit or pass "." to inspect the configured workspace root(s).',
+        },
         maxDepth: {
           type: 'integer',
           minimum: 1,
@@ -653,7 +766,6 @@ export function createFileTools(
           description: 'Maximum recursion depth (default 2).',
         },
       },
-      required: ['dirPath'],
       additionalProperties: false,
     },
     annotations: {
@@ -664,15 +776,40 @@ export function createFileTools(
       openWorldHint: false,
     },
     handler: (args) => {
-      const parsed = fsListSchema.safeParse(args);
+      const parsed = fsListSchema.safeParse(args ?? {});
       if (!parsed.success) return errorResult(formatZodError(parsed.error));
 
       const { dirPath, maxDepth } = parsed.data;
+      const trimmedDir = dirPath?.trim() ?? '';
+      const isDefaultRootRequest =
+        trimmedDir === '' || trimmedDir === '.' || trimmedDir === './' || trimmedDir === '.\\';
+
+      let targetDir = trimmedDir;
+      if (isDefaultRootRequest) {
+        const roots = runtime
+          .getConfig()
+          .workspaceRoots.filter((r) => typeof r === 'string' && r.trim() !== '');
+        if (roots.length === 0) {
+          return errorResult(
+            'No workspaceRoots are configured; add a project directory in the Admin console.',
+          );
+        }
+        if (roots.length > 1) {
+          return textResult(
+            [
+              `Multiple workspaceRoots (${roots.length}) are configured. Pass one of these absolute paths as dirPath:`,
+              ...roots.map((r) => `- ${r}`),
+            ].join('\n'),
+          );
+        }
+        targetDir = roots[0]!;
+      }
+
       try {
-        const realDir = guardWorkspacePath(runtime, dirPath);
+        const realDir = guardWorkspacePath(runtime, targetDir);
         const stat = fs.statSync(realDir);
         if (!stat.isDirectory()) {
-          return errorResult(`Target is not a directory: ${dirPath}`);
+          return errorResult(`Target is not a directory: ${targetDir}`);
         }
         const lines: string[] = [`${realDir}/`];
         buildDirectoryTree(runtime, realDir, 1, maxDepth, '  ', lines);
@@ -1013,6 +1150,7 @@ export function createFileTools(
   };
 
   return [
+    workspaceListTool,
     fsListTool,
     fsReadTool,
     fsBatchReadTool,

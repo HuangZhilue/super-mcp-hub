@@ -755,7 +755,7 @@ describe('Phase 3 — Skills Engine & Security Isolation', () => {
 /* -------------------------------------------------------------------------- */
 
 describe('Phase 3 — Meta Mode Routing & Redacted Audit Logs', () => {
-  it('exposes only 3 meta tools in meta mode, completes discover -> schema -> invoke, blocks unauthorized tools, and records redacted audit logs', async () => {
+  it('exposes only 4 meta tools in meta mode, completes discover -> schema -> invoke, blocks unauthorized tools, and records redacted audit logs', async () => {
     const base = makeTempDir('meta-audit');
     const ws = path.join(base, 'repo');
     fs.mkdirSync(ws, { recursive: true });
@@ -816,7 +816,7 @@ describe('Phase 3 — Meta Mode Routing & Redacted Audit Logs', () => {
       logger: silentLogger,
     });
 
-    // tools/list returns ONLY the 3 meta tools
+    // tools/list returns ONLY the 4 meta tools (read/write-split)
     const listRes = await request(gateway)
       .post('/mcp')
       .set('Authorization', bearer)
@@ -826,6 +826,7 @@ describe('Phase 3 — Meta Mode Routing & Redacted Audit Logs', () => {
     expect(metaNames).toEqual([
       'hub_discover_tools',
       'hub_get_tool_schema',
+      'hub_invoke_readonly',
       'hub_invoke_tool',
     ]);
 

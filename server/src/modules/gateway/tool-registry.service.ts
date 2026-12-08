@@ -66,16 +66,18 @@ export interface CatalogToolEntry extends ListedMcpTool {
 const META_TOOL_NAMES = [
   'hub_discover_tools',
   'hub_get_tool_schema',
+  'hub_invoke_readonly',
   'hub_invoke_tool',
 ] as const;
 
 const META_TOOL_SET = new Set<string>(META_TOOL_NAMES);
+const MAX_INLINE_SCHEMA_TOOLS = 8;
 
 const META_TOOLS: ListedMcpTool[] = [
   {
     name: 'hub_discover_tools',
     description:
-      'Discover enabled Hub tools (built-in dev tools, skills, and external MCP tools) with optional query, category, or serverId filters.',
+      'Discover enabled Hub tools (built-in dev tools, skills, and external MCP tools) with optional query, category, or serverId filters. Also returns configured workspaceRoots and automatically includes inputSchema inline when <= 8 tools match (unless includeSchema=false).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -88,6 +90,11 @@ const META_TOOLS: ListedMcpTool[] = [
         serverId: {
           type: 'string',
           description: 'Filter external MCP tools by serverId.',
+        },
+        includeSchema: {
+          type: 'boolean',
+          default: true,
+          description: 'Include full inputSchema inline when matched tools <= 8 (default true).',
         },
       },
       additionalProperties: false,
@@ -102,7 +109,7 @@ const META_TOOLS: ListedMcpTool[] = [
   {
     name: 'hub_get_tool_schema',
     description:
-      'Fetch the full JSON inputSchema and annotations for a specific authorized tool before invoking it via hub_invoke_tool.',
+      'Fetch the full JSON inputSchema and annotations for a specific authorized tool before invoking it.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -119,9 +126,33 @@ const META_TOOLS: ListedMcpTool[] = [
     },
   },
   {
+    name: 'hub_invoke_readonly',
+    description:
+      'Invoke an authorized READ-ONLY Hub tool (annotations.readOnlyHint === true) by name. Rejects write/mutating tools with guidance to use hub_invoke_tool instead.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        toolName: { type: 'string', description: 'Exact authorized read-only tool name to invoke.' },
+        arguments: {
+          type: 'object',
+          description: 'Arguments object matching the target tool inputSchema.',
+          additionalProperties: true,
+        },
+      },
+      required: ['toolName'],
+      additionalProperties: false,
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  },
+  {
     name: 'hub_invoke_tool',
     description:
-      'Invoke any authorized Hub tool (built-in, skill, or external MCP tool) by name with its arguments object.',
+      'Invoke any authorized Hub tool (including write/edit/git/shell tools with side effects) by name with its arguments object.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -148,6 +179,7 @@ const discoverArgsSchema = z.object({
   query: z.string().optional(),
   category: z.enum(['all', 'builtin', 'skill', 'external']).default('all'),
   serverId: z.string().optional(),
+  includeSchema: z.boolean().default(true),
 });
 
 const getSchemaArgsSchema = z.object({
@@ -437,14 +469,22 @@ export class ToolRegistryService {
         );
       }
 
+      const config = this.runtime.getConfig();
+      const inlineSchemas =
+        parsed.data.includeSchema !== false && items.length <= MAX_INLINE_SCHEMA_TOOLS;
+
       const payload = {
         total: items.length,
+        inlineSchemasIncluded: inlineSchemas,
+        workspaceRoots: config.workspaceRoots,
         tools: items.map((item) => ({
           name: item.name,
           category: item.category,
           ...(item.serverId ? { serverId: item.serverId } : {}),
+          readOnlyHint: item.annotations.readOnlyHint,
           description: item.description,
           annotations: item.annotations,
+          ...(inlineSchemas ? { inputSchema: item.inputSchema } : {}),
         })),
       };
       return { result: textResult(JSON.stringify(payload, null, 2)) };
@@ -490,6 +530,76 @@ export class ToolRegistryService {
       };
     }
 
+    if (name === 'hub_invoke_readonly') {
+      const parsed = invokeToolArgsSchema.safeParse(args ?? {});
+      if (!parsed.success) return { result: errorResult(formatZodError(parsed.error)) };
+
+      const targetName = parsed.data.toolName;
+      if (META_TOOL_SET.has(targetName)) {
+        throw new ToolAccessError(
+          targetName,
+          `Meta tool "${targetName}" cannot be invoked recursively`,
+        );
+      }
+
+      const config = this.runtime.getConfig();
+      const profile = resolveProfile(config, context.profileName);
+      let effectiveReadOnly = false;
+      let targetServerId: string | undefined;
+
+      const builtin = this.tools.get(targetName);
+      if (builtin) {
+        if (
+          !profile.enabledBuiltinTools.includes('*') &&
+          !profile.enabledBuiltinTools.includes(targetName)
+        ) {
+          throw new ToolAccessError(
+            targetName,
+            `Tool "${targetName}" is not enabled in the active profile`,
+          );
+        }
+        effectiveReadOnly = builtin.annotations.readOnlyHint === true;
+      } else {
+        const externalTarget = this.resolveExternalTarget(config, profile, targetName);
+        if (!externalTarget) {
+          const parsedExt = parseNamespacedToolName(targetName);
+          if (parsedExt) {
+            const configuredServer = Object.keys(config.externalMcps).find(
+              (id) => sanitizeServerId(id) === parsedExt.safeServerId,
+            );
+            if (configuredServer) {
+              throw new ToolAccessError(
+                targetName,
+                `Tool "${targetName}" is disabled or not permitted in the active profile`,
+              );
+            }
+          }
+          throw new ToolAccessError(targetName, `Unknown tool: ${targetName}`);
+        }
+
+        targetServerId = externalTarget.serverId;
+        const descriptors = await this.mcpPool.listToolsForServer(externalTarget.serverId);
+        const descriptor = descriptors.find(
+          (d) => d.rawName === externalTarget.rawToolName || d.name === targetName,
+        );
+        if (!descriptor) {
+          throw new ToolAccessError(targetName, `Unknown tool: ${targetName}`);
+        }
+        effectiveReadOnly = descriptor.annotations.readOnlyHint === true;
+      }
+
+      if (!effectiveReadOnly) {
+        return {
+          result: errorResult(
+            `Tool "${targetName}" is not read-only; please call hub_invoke_tool instead.`,
+          ),
+          ...(targetServerId ? { serverId: targetServerId } : {}),
+        };
+      }
+
+      return this.executeUnderlyingTool(targetName, parsed.data.arguments, context);
+    }
+
     if (name === 'hub_invoke_tool') {
       const parsed = invokeToolArgsSchema.safeParse(args ?? {});
       if (!parsed.success) return { result: errorResult(formatZodError(parsed.error)) };
@@ -524,7 +634,7 @@ export class ToolRegistryService {
         if (!META_TOOL_SET.has(name)) {
           throw new ToolAccessError(
             name,
-            `Hub is in exposeMode="meta"; call hub_discover_tools / hub_get_tool_schema / hub_invoke_tool instead of "${name}"`,
+            `Hub is in exposeMode="meta"; call hub_discover_tools / hub_get_tool_schema / hub_invoke_readonly / hub_invoke_tool instead of "${name}"`,
           );
         }
         execution = await this.executeMetaTool(name, args, context);
@@ -608,7 +718,7 @@ export class ToolRegistryService {
       codingMode === 'direct'
         ? [
             '## Coding Workflow (codingMode: direct)',
-            '- Explore first using `fs_batch_read` (up to 10 snippets per call) and `fs_search` / `fs_list`.',
+            '- Explore first using `workspace_list` (to inspect configured project roots), `fs_batch_read` (up to 10 snippets per call), and `fs_search` / `fs_list`.',
             '- Before editing files in a Git repo, create a safety snapshot via `git_checkpoint`.',
             '- Apply changes directly with `fs_edit` (supports multi-patch atomic `edits[]`) or `fs_write_new`, whether small or large.',
             '- Verify changes by running build/test commands with `exec_start` (and `exec_poll` / `exec_kill` for longer jobs).',
@@ -616,6 +726,7 @@ export class ToolRegistryService {
           ].join('\n')
         : [
             '## Coding Workflow (codingMode: handoff)',
+            '- Inspect available projects via `workspace_list` and `fs_batch_read` / `fs_search`.',
             '- Small, localized edits may be applied directly with `fs_edit` after `git_checkpoint`.',
             '- For multi-file features or large refactors, write a complete, actionable implementation plan to `GEMINI_TASK.md` in the project root (via `fs_write_new` with `overwrite=true`) so local Antigravity can execute it.',
             '- Once the user confirms local execution is complete, verify the result using `git_diff` and `exec_start`.',
@@ -671,7 +782,10 @@ export class ToolRegistryService {
       sections.push(
         [
           '## Meta Tool Routing (exposeMode: meta)',
-          '- Use `hub_discover_tools` to search available tools, `hub_get_tool_schema` to inspect parameter schemas, and `hub_invoke_tool` to execute any authorized tool.',
+          '- Use `hub_discover_tools` to search available tools (when <= 8 tools match, `inputSchema` is included inline so no extra schema round-trip is needed) and view `workspaceRoots`.',
+          '- Use `hub_get_tool_schema` when you need the schema of a tool not inlined from a larger discovery list.',
+          '- Prefer `hub_invoke_readonly` for all read-only tools (`readOnlyHint: true`, such as `workspace_list`, `fs_list`, `fs_read`, `fs_batch_read`, `fs_search`, `git_status`, `git_diff`, `skill_read`).',
+          '- Use `hub_invoke_tool` for tools with side effects (such as `fs_edit`, `fs_write_new`, `git_checkpoint`, `git_commit`, `git_rollback`, `exec_start`, `exec_kill`).',
         ].join('\n'),
       );
     }

@@ -22,6 +22,7 @@
       "label": "代码开发与测试",
       "codingMode": "direct",
       "enabledBuiltinTools": [
+        "workspace_list",
         "fs_list",
         "fs_read",
         "fs_batch_read",

@@ -246,6 +246,7 @@ export interface DiscoveredMcp {
   hasPlaceholders: boolean;
   placeholders: DiscoveryPlaceholder[];
   alreadyImported: boolean;
+  sharedWith?: string[];
   parseError?: string;
 }
 
@@ -259,6 +260,7 @@ export interface DiscoveredSkill {
   kind: 'mcp' | 'skill' | 'rule' | 'instructions';
   skillRootDir?: string;
   alreadyImported: boolean;
+  sharedWith?: string[];
   parseError?: string;
 }
 

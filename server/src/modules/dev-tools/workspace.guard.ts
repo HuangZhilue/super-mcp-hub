@@ -260,9 +260,10 @@ export function assertInWorkspace(
     }
   }
 
+  const validRoots = roots.filter((r) => typeof r === 'string' && r.trim() !== '');
   throw new WorkspaceGuardError(
     'OUTSIDE_WORKSPACE',
     targetPath,
-    `Access denied: "${targetPath}" is outside configured workspaceRoots`,
+    `Access denied: "${targetPath}" is outside configured workspaceRoots. Configured workspaceRoots: [${validRoots.join(', ')}]`,
   );
 }

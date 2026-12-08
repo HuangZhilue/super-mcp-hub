@@ -714,9 +714,10 @@ describe('Phase 2 — Streamable HTTP /mcp Gateway', () => {
       name: string;
       annotations: Record<string, unknown>;
     }>;
-    expect(listedTools.length).toBe(18);
+    expect(listedTools.length).toBe(19);
     const listedNames = new Set(listedTools.map((t) => t.name));
     for (const expectedName of [
+      'workspace_list',
       'fs_list',
       'fs_read',
       'fs_batch_read',

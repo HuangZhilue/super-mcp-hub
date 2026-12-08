@@ -130,6 +130,7 @@ export class ConfigValidationError extends Error {
 /* -------------------------------------------------------------------------- */
 
 export const DEFAULT_BUILTIN_TOOL_IDS = [
+  'workspace_list',
   'fs_list',
   'fs_read',
   'fs_batch_read',

@@ -5,6 +5,7 @@ import {
   Download,
   FolderTree,
   Info,
+  Link2,
   Radar,
   Server,
   Sparkles,
@@ -22,9 +23,18 @@ import {
 } from '@/api/client';
 import { pushToast } from '@/composables/useHub';
 
-type TabKey = 'antigravity' | 'vscode' | 'copilot' | 'hermes' | 'claude' | 'cursor' | 'custom';
+type TabKey =
+  | 'shared-agents'
+  | 'antigravity'
+  | 'vscode'
+  | 'copilot'
+  | 'hermes'
+  | 'claude'
+  | 'cursor'
+  | 'custom';
 
 const TABS: Array<{ key: TabKey; label: string; apps: string[] }> = [
+  { key: 'shared-agents', label: '全局共享 (.agents)', apps: ['shared-agents'] },
   { key: 'antigravity', label: 'Antigravity', apps: ['antigravity'] },
   { key: 'vscode', label: 'VS Code', apps: ['vscode'] },
   { key: 'copilot', label: 'Copilot CLI', apps: ['copilot'] },
@@ -34,11 +44,26 @@ const TABS: Array<{ key: TabKey; label: string; apps: string[] }> = [
   { key: 'custom', label: '自定义', apps: ['custom'] },
 ];
 
+const APP_LABELS: Record<string, string> = {
+  'shared-agents': '全局共享 (.agents)',
+  antigravity: 'Antigravity',
+  vscode: 'VS Code',
+  copilot: 'Copilot',
+  hermes: 'Hermes',
+  claude: 'Claude',
+  cursor: 'Cursor',
+  custom: '自定义',
+};
+
+function formatSharedApp(app: string): string {
+  return APP_LABELS[app] ?? app;
+}
+
 const result = ref<DiscoveryResult | null>(null);
 const scanning = ref(false);
 const importing = ref(false);
 const error = ref<string | null>(null);
-const activeTab = ref<TabKey>('antigravity');
+const activeTab = ref<TabKey>('shared-agents');
 const selectedMcps = ref<Set<string>>(new Set());
 const selectedSkills = ref<Set<string>>(new Set());
 const placeholders = ref<Record<string, string>>({});
@@ -197,8 +222,8 @@ const sourceStatusTone = (status: string): string =>
       <div>
         <h1 class="text-base font-semibold tracking-tight">本地资产扫描</h1>
         <p class="text-2xs text-ink-400">
-          严格只读扫描本机 Antigravity / VS Code / Copilot / Hermes / Claude / Cursor 的 MCP、插件内置 MCP、
-          Skills 与规则文档，非破坏导入 —— 绝不修改原工具的任何配置文件。
+          严格只读扫描本机全局共享 (.agents) / Antigravity / VS Code / Copilot / Hermes / Claude / Cursor 的
+          MCP、插件内置 MCP、Skills 与规则文档，自动识别 Windows 软/硬链接去重并非破坏导入 —— 绝不修改原工具的任何配置文件。
         </p>
       </div>
       <div class="flex items-center gap-2">
@@ -334,6 +359,14 @@ const sourceStatusTone = (status: string): string =>
                     <span v-if="mcp.hasPlaceholders" class="badge badge-warn">
                       <TriangleAlert :size="10" />含占位符
                     </span>
+                    <span
+                      v-for="sharedApp in mcp.sharedWith ?? []"
+                      :key="sharedApp"
+                      class="badge badge-violet"
+                      :title="`该配置通过软/硬链接共享至 ${formatSharedApp(sharedApp)}`"
+                    >
+                      <Link2 :size="10" />共享至 {{ formatSharedApp(sharedApp) }}
+                    </span>
                     <span v-if="mcp.parseError" class="badge badge-bad">解析失败</span>
                   </div>
                   <p class="mt-0.5 truncate text-2xs text-ink-500" :title="mcp.sourcePath">
@@ -380,6 +413,14 @@ const sourceStatusTone = (status: string): string =>
                     <span class="badge badge-idle">{{ skill.kind }}</span>
                     <span v-if="skill.alreadyImported" class="badge badge-ok">
                       <CircleCheck :size="10" />已导入
+                    </span>
+                    <span
+                      v-for="sharedApp in skill.sharedWith ?? []"
+                      :key="sharedApp"
+                      class="badge badge-violet"
+                      :title="`该资产通过软/硬链接共享至 ${formatSharedApp(sharedApp)}`"
+                    >
+                      <Link2 :size="10" />共享至 {{ formatSharedApp(sharedApp) }}
                     </span>
                     <span v-for="tag in skill.tags" :key="tag" class="badge badge-accent">{{ tag }}</span>
                   </div>

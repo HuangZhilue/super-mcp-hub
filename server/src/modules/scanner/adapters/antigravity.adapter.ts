@@ -11,10 +11,16 @@
  *    `~/.gemini/antigravity-cli/skills`, `<ws>/.agents/skills`,
  *    `<ws>/.agents/rules/*.md`, `AGENTS.md`, `GEMINI.md`
  */
-import fs from 'node:fs';
 import path from 'node:path';
 import { dedupeMcps, dedupeSkills, inWorkspace, scanMcpConfigFiles, type McpConfigFileSpec } from './adapter.util.js';
-import { isDirectory, scanSkillsContainer, scanSkillTarget, sourceReport } from '../scan.util.js';
+import {
+  findFilesByNameRecursive,
+  isDirectory,
+  listSubdirectories,
+  scanSkillsContainer,
+  scanSkillTarget,
+  sourceReport,
+} from '../scan.util.js';
 import type {
   AdapterScanResult,
   DiscoveredSkill,
@@ -55,8 +61,8 @@ export class AntigravityAdapter implements ScannerAdapter {
       ...context.workspaceRoots.map((root) => inWorkspace(root, '.agents', 'plugins')),
     ];
     for (const pluginRoot of pluginDirs) {
-      for (const pluginDir of listPluginDirs(pluginRoot)) {
-        for (const mcpFile of findPluginMcpFiles(pluginDir, PLUGIN_SCAN_DEPTH)) {
+      for (const pluginDir of listSubdirectories(pluginRoot)) {
+        for (const mcpFile of findFilesByNameRecursive(pluginDir, PLUGIN_MCP_FILE_NAMES, PLUGIN_SCAN_DEPTH)) {
           specs.push({
             sourceApp: this.sourceApp,
             filePath: mcpFile,
@@ -71,7 +77,7 @@ export class AntigravityAdapter implements ScannerAdapter {
     const sources: DiscoverySourceReport[] = [...reports];
 
     for (const pluginRoot of pluginDirs) {
-      for (const pluginDir of listPluginDirs(pluginRoot)) {
+      for (const pluginDir of listSubdirectories(pluginRoot)) {
         const pluginSkills = scanSkillsContainer(this.sourceApp, path.join(pluginDir, 'skills'));
         if (pluginSkills.length > 0) {
           skills.push(...pluginSkills);
@@ -137,39 +143,4 @@ function collectContainer(
     sources.push(sourceReport(sourceApp, container, 'parsed', 0, found.length));
   }
   return found;
-}
-
-function listPluginDirs(pluginRoot: string): string[] {
-  if (!isDirectory(pluginRoot)) return [];
-  try {
-    return fs
-      .readdirSync(pluginRoot, { withFileTypes: true })
-      .filter((entry) => entry.isDirectory())
-      .map((entry) => path.join(pluginRoot, entry.name))
-      .sort((a, b) => a.localeCompare(b));
-  } catch {
-    return [];
-  }
-}
-
-function findPluginMcpFiles(dir: string, depth: number): string[] {
-  const results: string[] = [];
-  const walk = (current: string, remaining: number): void => {
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(current, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      const child = path.join(current, entry.name);
-      if (entry.isFile() && PLUGIN_MCP_FILE_NAMES.includes(entry.name.toLowerCase())) {
-        results.push(child);
-      } else if (entry.isDirectory() && remaining > 0 && entry.name !== 'node_modules') {
-        walk(child, remaining - 1);
-      }
-    }
-  };
-  walk(dir, depth);
-  return results;
 }

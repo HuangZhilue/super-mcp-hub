@@ -16,12 +16,16 @@ import { AntigravityAdapter } from './adapters/antigravity.adapter.js';
 import { ClaudeCursorAdapter } from './adapters/claude-cursor.adapter.js';
 import { CustomAdapter } from './adapters/custom.adapter.js';
 import { HermesAdapter } from './adapters/hermes.adapter.js';
+import { SharedAgentsAdapter } from './adapters/shared-agents.adapter.js';
 import { VscodeCopilotAdapter } from './adapters/vscode-copilot.adapter.js';
+import { isPathWithin } from '../dev-tools/workspace.guard.js';
 import {
+  canonicalTargetKey,
   collectPlaceholders,
   isFile,
   isPlainObject,
   pathKey,
+  safeRealPath,
   substitutePlaceholdersInTree,
 } from './scan.util.js';
 import {
@@ -35,6 +39,7 @@ import {
 } from './scanner.types.js';
 
 export const DEFAULT_SCANNER_ADAPTERS: readonly ScannerAdapter[] = [
+  new SharedAgentsAdapter(),
   new AntigravityAdapter(),
   new VscodeCopilotAdapter(),
   new HermesAdapter(),
@@ -135,23 +140,29 @@ export class DiscoveryService {
     }
 
     const knownMcpIdentities = new Set(
-          Object.values(config.externalMcps).map((entry) => mcpIdentityKey(entry)),
+      Object.values(config.externalMcps).map((entry) => mcpIdentityKey(entry)),
     );
-    const knownSkillPaths = new Set(
-          Object.values(config.skills).map((entry) => pathKey(path.resolve(entry.path))),
-    );
+    const knownSkillKeys = new Set<string>();
+    for (const entry of Object.values(config.skills)) {
+      knownSkillKeys.add(pathKey(path.resolve(entry.path)));
+      knownSkillKeys.add(canonicalTargetKey(entry.path));
+    }
 
-    const dedupedMcps = dedupeById(mcps).map((item) => ({
+    const sharedAgentsDir = path.join(context.homeDir, '.agents');
+
+    const dedupedMcps = dedupeMcpsByRealPath(dedupeById(mcps), sharedAgentsDir).map((item) => ({
       ...item,
-          alreadyImported: knownMcpIdentities.has(mcpIdentityKey(item.config)),
+      alreadyImported: knownMcpIdentities.has(mcpIdentityKey(item.config)),
     }));
 
-    const dedupedSkills = dedupeById(skills).map((item) => ({
+    const dedupedSkills = dedupeSkillsByRealPath(dedupeById(skills), sharedAgentsDir).map((item) => ({
       ...item,
       alreadyImported: [
         item.skillRootDir ? pathKey(path.resolve(item.skillRootDir)) : undefined,
+        item.skillRootDir ? canonicalTargetKey(item.skillRootDir) : undefined,
         pathKey(path.resolve(item.sourcePath)),
-      ].some((candidate) => candidate !== undefined && knownSkillPaths.has(candidate)),
+        canonicalTargetKey(item.sourcePath),
+      ].some((candidate) => candidate !== undefined && knownSkillKeys.has(candidate)),
     }));
 
     this.logger.info('asset discovery finished', {
@@ -247,9 +258,12 @@ export class DiscoveryService {
           continue;
         }
 
-        const resolvedPath = path.resolve(targetPath);
+        const resolvedPath = safeRealPath(targetPath);
+        const targetCanonicalKey = canonicalTargetKey(resolvedPath);
         const existingId = Object.entries(draft.skills).find(
-          ([, entry]) => pathKey(path.resolve(entry.path)) === pathKey(resolvedPath),
+          ([, entry]) =>
+            pathKey(path.resolve(entry.path)) === pathKey(resolvedPath) ||
+            canonicalTargetKey(entry.path) === targetCanonicalKey,
         )?.[0];
 
         if (existingId) {
@@ -318,6 +332,142 @@ function dedupeById<T extends { id: string }>(items: T[]): T[] {
     if (!seen.has(item.id)) seen.set(item.id, item);
   }
   return [...seen.values()];
+}
+
+function sourcePriority(
+  sourceApp: string,
+  candidatePath: string,
+  sharedAgentsDir: string,
+): number {
+  if (sourceApp === 'shared-agents') return 4;
+  try {
+    if (isPathWithin(candidatePath, sharedAgentsDir)) return 3;
+  } catch {
+    /* ignore */
+  }
+  const abs = path.resolve(candidatePath);
+  const real = safeRealPath(abs);
+  if (pathKey(abs) === pathKey(real)) return 2;
+  return 1;
+}
+
+/**
+ * Merges duplicate skills pointing to the same real directory/file (e.g. via
+ * Windows `mklink /J`, `/D`, or `/H`), preferring `%USERPROFILE%\.agents` as
+ * the canonical entry and recording all other referencing tools in `sharedWith`.
+ */
+function dedupeSkillsByRealPath(
+  skills: DiscoveredSkill[],
+  sharedAgentsDir: string,
+): DiscoveredSkill[] {
+  const groups = new Map<string, DiscoveredSkill[]>();
+  for (const item of skills) {
+    const target = item.skillRootDir ?? item.sourcePath;
+    const key = canonicalTargetKey(target);
+    const list = groups.get(key);
+    if (list) list.push(item);
+    else groups.set(key, [item]);
+  }
+
+  const merged: DiscoveredSkill[] = [];
+  for (const group of groups.values()) {
+    if (group.length === 1) {
+      merged.push(group[0]!);
+      continue;
+    }
+
+    let winner = group[0]!;
+    let winnerScore = sourcePriority(
+      winner.sourceApp,
+      winner.skillRootDir ?? winner.sourcePath,
+      sharedAgentsDir,
+    );
+    for (let i = 1; i < group.length; i++) {
+      const candidate = group[i]!;
+      const score = sourcePriority(
+        candidate.sourceApp,
+        candidate.skillRootDir ?? candidate.sourcePath,
+        sharedAgentsDir,
+      );
+      if (score > winnerScore) {
+        winner = candidate;
+        winnerScore = score;
+      }
+    }
+
+    const sharedApps = new Set<string>();
+    for (const item of group) {
+      if (item.sourceApp !== winner.sourceApp) {
+        sharedApps.add(item.sourceApp);
+      }
+      for (const extra of item.sharedWith ?? []) {
+        if (extra !== winner.sourceApp) sharedApps.add(extra);
+      }
+    }
+
+    const sharedWith = [...sharedApps].sort((a, b) => a.localeCompare(b));
+    merged.push({
+      ...winner,
+      ...(sharedWith.length > 0 ? { sharedWith } : {}),
+    });
+  }
+
+  return merged;
+}
+
+/**
+ * Merges duplicate MCP entries originating from the same underlying config file
+ * reached through symlinks/hardlinks, preferring `%USERPROFILE%\.agents` and
+ * recording linked apps in `sharedWith`.
+ */
+function dedupeMcpsByRealPath(
+  mcps: DiscoveredMcp[],
+  sharedAgentsDir: string,
+): DiscoveredMcp[] {
+  const groups = new Map<string, DiscoveredMcp[]>();
+  for (const item of mcps) {
+    const key = `${canonicalTargetKey(item.sourcePath)}#${item.serverId}`;
+    const list = groups.get(key);
+    if (list) list.push(item);
+    else groups.set(key, [item]);
+  }
+
+  const merged: DiscoveredMcp[] = [];
+  for (const group of groups.values()) {
+    if (group.length === 1) {
+      merged.push(group[0]!);
+      continue;
+    }
+
+    let winner = group[0]!;
+    let winnerScore = sourcePriority(winner.sourceApp, winner.sourcePath, sharedAgentsDir);
+    for (let i = 1; i < group.length; i++) {
+      const candidate = group[i]!;
+      const score = sourcePriority(candidate.sourceApp, candidate.sourcePath, sharedAgentsDir);
+      if (score > winnerScore) {
+        winner = candidate;
+        winnerScore = score;
+      }
+    }
+
+    const sharedApps = new Set<string>();
+    for (const item of group) {
+      if (item.sourceApp !== winner.sourceApp) {
+        sharedApps.add(item.sourceApp);
+      }
+      for (const extra of item.sharedWith ?? []) {
+        if (extra !== winner.sourceApp) sharedApps.add(extra);
+      }
+    }
+
+    const sharedWith = [...sharedApps].sort((a, b) => a.localeCompare(b));
+    merged.push({
+      ...winner,
+      ...(sharedWith.length > 0 ? { sharedWith } : {}),
+    });
+  }
+
+  return merged;
 }
 
 /**

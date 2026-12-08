@@ -47,6 +47,162 @@ export function pathKey(targetPath: string): string {
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
+/** Resolves symlinks / Windows Junctions to canonical realpath, falling back to path.resolve. */
+export function safeRealPath(targetPath: string): string {
+  const abs = path.resolve(targetPath);
+  try {
+    return fs.realpathSync(abs);
+  } catch {
+    return abs;
+  }
+}
+
+/**
+ * Computes a canonical identity key for a file or directory across symlinks,
+ * Windows Junctions (`/J`), directory symlinks (`/D`), and NTFS hard links (`/H`).
+ */
+export function canonicalTargetKey(targetPath: string): string {
+  const real = safeRealPath(targetPath);
+  try {
+    const stat = fs.statSync(real, { bigint: true });
+    if (stat.isFile() && stat.nlink > 1n && stat.ino > 0n) {
+      return `ino:${stat.dev.toString()}:${stat.ino.toString()}`;
+    }
+  } catch {
+    /* fall back to realpath key */
+  }
+  return pathKey(real);
+}
+
+export interface ResolvedDirent {
+  entry: fs.Dirent;
+  fullPath: string;
+  isDirectory: boolean;
+  isFile: boolean;
+  isSymbolicLink: boolean;
+  realPath: string;
+}
+
+/**
+ * Safely classifies a `fs.Dirent` entry, following symlinks & Windows Junctions
+ * via `fs.statSync`. Broken/dangling links return `null` so traversal skips them
+ * cleanly without crashing.
+ */
+export function resolveDirentTarget(dirPath: string, entry: fs.Dirent): ResolvedDirent | null {
+  const fullPath = path.join(dirPath, entry.name);
+  const isSymlink = entry.isSymbolicLink();
+
+  if (isSymlink) {
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(fullPath);
+    } catch {
+      return null;
+    }
+    return {
+      entry,
+      fullPath,
+      isDirectory: stat.isDirectory(),
+      isFile: stat.isFile(),
+      isSymbolicLink: true,
+      realPath: safeRealPath(fullPath),
+    };
+  }
+
+  const isDir = entry.isDirectory();
+  const isRegFile = entry.isFile();
+  if (!isDir && !isRegFile) {
+    try {
+      const stat = fs.statSync(fullPath);
+      return {
+        entry,
+        fullPath,
+        isDirectory: stat.isDirectory(),
+        isFile: stat.isFile(),
+        isSymbolicLink: false,
+        realPath: safeRealPath(fullPath),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  return {
+    entry,
+    fullPath,
+    isDirectory: isDir,
+    isFile: isRegFile,
+    isSymbolicLink: false,
+    realPath: safeRealPath(fullPath),
+  };
+}
+
+/** Lists immediate subdirectories (following symlinks & Windows Junctions, skipping broken links). */
+export function listSubdirectories(dirPath: string): string[] {
+  if (!isDirectory(dirPath)) return [];
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dirPath, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const dirs: string[] = [];
+  for (const entry of entries) {
+    const resolved = resolveDirentTarget(dirPath, entry);
+    if (resolved?.isDirectory) {
+      dirs.push(resolved.fullPath);
+    }
+  }
+  return dirs.sort((a, b) => a.localeCompare(b));
+}
+
+/**
+ * Recursively finds files matching `fileNamesLower` up to `maxDepth`,
+ * following symlinks/junctions while tracking `visitedRealPaths` to prevent loops.
+ */
+export function findFilesByNameRecursive(
+  dirPath: string,
+  fileNamesLower: readonly string[],
+  maxDepth: number,
+  visitedRealPaths: Set<string> = new Set<string>(),
+): string[] {
+  const results: string[] = [];
+  const nameSet = new Set(fileNamesLower.map((n) => n.toLowerCase()));
+
+  const walk = (current: string, remaining: number): void => {
+    const realKey = pathKey(safeRealPath(current));
+    if (visitedRealPaths.has(realKey)) return;
+    visitedRealPaths.add(realKey);
+
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true });
+    } catch {
+      return;
+    }
+
+    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+      const resolved = resolveDirentTarget(current, entry);
+      if (!resolved) continue;
+      if (resolved.isFile && nameSet.has(entry.name.toLowerCase())) {
+        results.push(resolved.fullPath);
+      } else if (
+        resolved.isDirectory &&
+        remaining > 0 &&
+        entry.name !== 'node_modules' &&
+        entry.name !== '.git'
+      ) {
+        walk(resolved.fullPath, remaining - 1);
+      }
+    }
+  };
+
+  if (isDirectory(dirPath)) {
+    walk(dirPath, maxDepth);
+  }
+  return results;
+}
+
 export interface ReadTextResult {
   ok: boolean;
   text?: string;
@@ -398,8 +554,17 @@ export function readSkillFile(
   }
 }
 
-function listFilesRecursive(dirPath: string, depth: number, predicate: (file: string) => boolean): string[] {
+function listFilesRecursive(
+  dirPath: string,
+  depth: number,
+  predicate: (file: string) => boolean,
+  visitedRealPaths: Set<string> = new Set<string>(),
+): string[] {
   if (depth < 0) return [];
+  const realDirKey = pathKey(safeRealPath(dirPath));
+  if (visitedRealPaths.has(realDirKey)) return [];
+  visitedRealPaths.add(realDirKey);
+
   let entries: fs.Dirent[];
   try {
     entries = fs.readdirSync(dirPath, { withFileTypes: true });
@@ -409,24 +574,28 @@ function listFilesRecursive(dirPath: string, depth: number, predicate: (file: st
 
   const files: string[] = [];
   for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
-    const child = path.join(dirPath, entry.name);
-    if (entry.isDirectory()) {
-      files.push(...listFilesRecursive(child, depth - 1, predicate));
-    } else if (entry.isFile() && predicate(child)) {
-      files.push(child);
+    const resolved = resolveDirentTarget(dirPath, entry);
+    if (!resolved) continue;
+    if (resolved.isDirectory) {
+      if (entry.name === 'node_modules' || entry.name === '.git') continue;
+      files.push(...listFilesRecursive(resolved.fullPath, depth - 1, predicate, visitedRealPaths));
+    } else if (resolved.isFile && predicate(resolved.fullPath)) {
+      files.push(resolved.fullPath);
     }
   }
   return files;
 }
 
-/** Resolves `SKILL.md` inside a skill directory (exact match, then case-insensitive). */
+/** Resolves `SKILL.md` inside a skill directory (exact match, then case-insensitive; symlink-safe). */
 function findSkillMarkdown(dirPath: string): string | undefined {
   const exact = path.join(dirPath, 'SKILL.md');
   if (isFile(exact)) return exact;
   try {
     for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
-      if (entry.isFile() && entry.name.toLowerCase() === 'skill.md') {
-        return path.join(dirPath, entry.name);
+      if (entry.name.toLowerCase() !== 'skill.md') continue;
+      const resolved = resolveDirentTarget(dirPath, entry);
+      if (resolved?.isFile) {
+        return resolved.fullPath;
       }
     }
   } catch {
@@ -473,30 +642,59 @@ export function scanSkillTarget(target: SkillScanTarget): DiscoveredSkill[] {
   return found;
 }
 
+const SKIP_SKILL_SUBDIRS = new Set(['node_modules', '.git', 'references', 'templates', 'assets']);
+
 /**
- * Scans a container directory whose immediate children are skill directories
- * (`skills/<name>/SKILL.md`), skipping unrelated folders silently.
+ * Scans a container directory containing skill directories (`skills/<name>/SKILL.md`
+ * or nested category folders such as `skills/<category>/<name>/SKILL.md`).
+ * Fully follows symlinks & Windows Junctions (`/D`, `/J`) while preventing cycles
+ * via `visitedRealPaths`.
  */
-export function scanSkillsContainer(sourceApp: ScannerSourceApp, containerDir: string): DiscoveredSkill[] {
+export function scanSkillsContainer(
+  sourceApp: ScannerSourceApp,
+  containerDir: string,
+  maxDepth = 4,
+): DiscoveredSkill[] {
   if (!isDirectory(containerDir)) return [];
-  let entries: fs.Dirent[];
-  try {
-    entries = fs.readdirSync(containerDir, { withFileTypes: true });
-  } catch {
-    return [];
-  }
 
   const found: DiscoveredSkill[] = [];
-  for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
-    if (!entry.isDirectory()) continue;
-    const skillDir = path.join(containerDir, entry.name);
-    const skillMd = findSkillMarkdown(skillDir);
-    if (skillMd) found.push(readSkillFile(sourceApp, skillMd, 'skill', skillDir));
-  }
+  const visitedRealPaths = new Set<string>();
+
+  const walk = (currentDir: string, remainingDepth: number): void => {
+    const realKey = pathKey(safeRealPath(currentDir));
+    if (visitedRealPaths.has(realKey)) return;
+    visitedRealPaths.add(realKey);
+
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(currentDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+
+    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+      if (SKIP_SKILL_SUBDIRS.has(entry.name.toLowerCase())) continue;
+      const resolved = resolveDirentTarget(currentDir, entry);
+      if (!resolved || !resolved.isDirectory) continue;
+
+      const childRealKey = pathKey(resolved.realPath);
+      if (visitedRealPaths.has(childRealKey)) continue;
+
+      const skillMd = findSkillMarkdown(resolved.fullPath);
+      if (skillMd) {
+        visitedRealPaths.add(childRealKey);
+        found.push(readSkillFile(sourceApp, skillMd, 'skill', resolved.fullPath));
+      } else if (remainingDepth > 1) {
+        walk(resolved.fullPath, remainingDepth - 1);
+      }
+    }
+  };
+
+  walk(containerDir, maxDepth);
   return found;
 }
 
-/** Scans `<dir>/*.<ext>` (non-recursive), used for `rules/*.md` and `rules/*.mdc`. */
+/** Scans `<dir>/*.<ext>` (non-recursive, symlink-safe), used for `rules/*.md` and `rules/*.mdc`. */
 export function scanFlatFiles(
   sourceApp: ScannerSourceApp,
   dirPath: string,
@@ -510,10 +708,15 @@ export function scanFlatFiles(
   } catch {
     return [];
   }
-  return entries
-    .filter((entry) => entry.isFile() && matchesExtension(entry.name, extension))
-    .sort((a, b) => a.name.localeCompare(b.name))
-    .map((entry) => readSkillFile(sourceApp, path.join(dirPath, entry.name), kind));
+  const files: string[] = [];
+  for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+    if (!matchesExtension(entry.name, extension)) continue;
+    const resolved = resolveDirentTarget(dirPath, entry);
+    if (resolved?.isFile) {
+      files.push(resolved.fullPath);
+    }
+  }
+  return files.map((filePath) => readSkillFile(sourceApp, filePath, kind));
 }
 
 /** Sources report helper. */
