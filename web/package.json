@@ -1,0 +1,10 @@
+{
+  "name": "@super-mcp-hub/web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Super MCP Hub Vue 3 admin console (implemented in Phase 6).",
+  "scripts": {
+    "build": "node -e \"console.log('[web] placeholder workspace: Vue 3 console arrives in Phase 6')\""
+  }
+}

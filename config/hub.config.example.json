@@ -1,0 +1,50 @@
+{
+  "publicBaseUrl": "https://mcp.your-domain.com",
+  "exposeMode": "flat",
+  "codingMode": "direct",
+  "activeProfile": "coding",
+  "publicDiffReview": false,
+  "allowReviewActions": false,
+  "workspaceRoots": [],
+  "protectedBranches": ["main", "master"],
+  "blockedCommandPatterns": [
+    "rm\\s+-rf\\s+[\\/\\\\]",
+    "format\\s+[a-z]:",
+    "shutdown",
+    "git\\s+push\\s+.*--force"
+  ],
+  "customScanPaths": {
+    "mcpConfigFiles": [],
+    "skillDirs": []
+  },
+  "profiles": {
+    "coding": {
+      "label": "代码开发与测试",
+      "codingMode": "direct",
+      "enabledBuiltinTools": [
+        "fs_list",
+        "fs_read",
+        "fs_batch_read",
+        "fs_search",
+        "fs_edit",
+        "fs_write_new",
+        "git_status",
+        "git_diff",
+        "git_log",
+        "git_checkpoint",
+        "git_commit",
+        "git_rollback",
+        "exec_start",
+        "exec_poll",
+        "exec_kill",
+        "skill_list",
+        "skill_read",
+        "skill_read_asset"
+      ],
+      "enabledMcpServers": {},
+      "enabledSkills": []
+    }
+  },
+  "externalMcps": {},
+  "skills": {}
+}
