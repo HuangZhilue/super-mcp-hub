@@ -15,7 +15,14 @@ export interface ToolAnnotations {
 
 export type McpContentBlock =
   | { type: 'text'; text: string }
-  | { type: 'image'; data: string; mimeType: string };
+  | { type: 'image'; data: string; mimeType: string }
+  | { type: 'audio'; data: string; mimeType: string }
+  | {
+      type: 'resource';
+      resource:
+        | { uri: string; text: string; mimeType?: string }
+        | { uri: string; blob: string; mimeType?: string };
+    };
 
 export interface ToolCallResult {
   content: McpContentBlock[];
@@ -25,6 +32,7 @@ export interface ToolCallResult {
 export interface ToolExecutionContext {
   profileName?: string;
   clientId?: string;
+  ip?: string;
 }
 
 export interface RegisteredTool {

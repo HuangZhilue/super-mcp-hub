@@ -704,7 +704,7 @@ describe('Phase 2 — Streamable HTTP /mcp Gateway', () => {
     expect(handoffInstructions).toContain('codingMode: handoff');
     expect(handoffInstructions).toContain('GEMINI_TASK.md');
 
-    // tools/list returns all 15 Phase 2 tools with all 4 boolean annotations
+    // tools/list returns all 18 default built-in tools (15 dev + 3 skill) with all 4 boolean annotations
     const listRes = await request(gateway)
       .post('/mcp')
       .set('Authorization', bearer)
@@ -714,7 +714,30 @@ describe('Phase 2 — Streamable HTTP /mcp Gateway', () => {
       name: string;
       annotations: Record<string, unknown>;
     }>;
-    expect(listedTools.length).toBe(15);
+    expect(listedTools.length).toBe(18);
+    const listedNames = new Set(listedTools.map((t) => t.name));
+    for (const expectedName of [
+      'fs_list',
+      'fs_read',
+      'fs_batch_read',
+      'fs_search',
+      'fs_edit',
+      'fs_write_new',
+      'git_status',
+      'git_diff',
+      'git_log',
+      'git_checkpoint',
+      'git_commit',
+      'git_rollback',
+      'exec_start',
+      'exec_poll',
+      'exec_kill',
+      'skill_list',
+      'skill_read',
+      'skill_read_asset',
+    ]) {
+      expect(listedNames.has(expectedName)).toBe(true);
+    }
     for (const tool of listedTools) {
       expect(typeof tool.annotations.readOnlyHint).toBe('boolean');
       expect(typeof tool.annotations.destructiveHint).toBe('boolean');

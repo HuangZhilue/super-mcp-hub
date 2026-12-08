@@ -33,7 +33,9 @@ export const externalMcpSchema = z
     command: z.string().optional(),
     args: z.array(z.string()).default([]),
     env: z.record(z.string()).default({}),
+    cwd: z.string().optional(),
     url: z.string().optional(),
+    serverUrl: z.string().optional(),
     headers: z.record(z.string()).default({}),
     enabled: z.boolean().default(true),
     idleTimeoutMs: z.number().int().positive().max(24 * 60 * 60 * 1000).default(10 * 60 * 1000),
@@ -44,8 +46,12 @@ export const externalMcpSchema = z
     if (value.transport === 'stdio' && !value.command) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['command'], message: 'stdio MCP requires "command"' });
     }
-    if (value.transport === 'http' && !value.url) {
-      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['url'], message: 'http MCP requires "url"' });
+    if (value.transport === 'http' && !value.url && !value.serverUrl) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['url'],
+        message: 'http MCP requires "url" or "serverUrl"',
+      });
     }
   });
 export type ExternalMcpConfig = z.infer<typeof externalMcpSchema>;

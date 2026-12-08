@@ -3,14 +3,17 @@ import type { Server } from 'node:http';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
+import { AuditService } from './core/audit.service.js';
 import { getEnv, type HubEnv } from './core/env.js';
 import { ConfigStore, getConfigStore, type HubConfig } from './core/config.store.js';
 import { HubDatabase, getDb, type HubDatabase as HubDatabaseType } from './core/db.js';
 import { createLogger, rootLogger, type Logger } from './core/logger.js';
 import { createMcpGatewayRouter } from './modules/gateway/mcp-gateway.router.js';
 import { ToolRegistryService } from './modules/gateway/tool-registry.service.js';
+import { McpPoolService } from './modules/mcp-pool/mcp-pool.service.js';
 import { createOAuthRouter } from './modules/oauth/oauth.router.js';
 import { OAuthStore } from './modules/oauth/oauth.store.js';
+import { SkillsService } from './modules/skills/skills.service.js';
 
 /** Paths the Gateway (public, FRP-mapped) port is ever allowed to serve. */
 export const GATEWAY_ALLOWED_PREFIXES = [
@@ -57,6 +60,9 @@ export interface AppDependencies {
   configStore?: ConfigStore;
   db?: HubDatabaseType;
   oauthStore?: OAuthStore;
+  auditService?: AuditService;
+  skillsService?: SkillsService;
+  mcpPool?: McpPoolService;
   toolRegistry?: ToolRegistryService;
   logger?: Logger;
   env?: HubEnv;
@@ -71,6 +77,7 @@ interface ResolvedDeps {
   getConfig: () => HubConfig;
   db: HubDatabaseType;
   oauthStore: OAuthStore;
+  auditService: AuditService;
   toolRegistry?: ToolRegistryService;
   logger: Logger;
   configStorePath: string;
@@ -86,14 +93,23 @@ function resolveDeps(deps: AppDependencies, role: AppRole): ResolvedDeps {
   const db = deps.db ?? getDb();
   const oauthStore = deps.oauthStore ?? new OAuthStore({ db, env, now: deps.now });
   const logger = deps.logger ?? rootLogger.child(role);
+  const auditService =
+    deps.auditService ?? new AuditService({ db, logger: logger.child('audit'), now: deps.now });
   const toolRegistry =
     role === 'gateway'
       ? (deps.toolRegistry ??
-        new ToolRegistryService({
-          getConfig,
-          env,
-          logger: logger.child('tools'),
-        }))
+        new ToolRegistryService(
+          {
+            getConfig,
+            env,
+            logger: logger.child('tools'),
+          },
+          {
+            auditService,
+            ...(deps.skillsService ? { skillsService: deps.skillsService } : {}),
+            ...(deps.mcpPool ? { mcpPool: deps.mcpPool } : {}),
+          },
+        ))
       : deps.toolRegistry;
   return {
     env,
@@ -101,6 +117,7 @@ function resolveDeps(deps: AppDependencies, role: AppRole): ResolvedDeps {
     getConfig,
     db,
     oauthStore,
+    auditService,
     toolRegistry,
     logger,
     configStorePath: store.configPath,
@@ -298,13 +315,29 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
     options.config !== undefined
       ? options.config
       : (configStore.cachedConfig ?? configStore.loadSync());
+  const auditService =
+    options.auditService ??
+    new AuditService({ db, logger: logger.child('audit'), now: options.now });
+  const skillsService =
+    options.skillsService ??
+    new SkillsService({ getConfig, logger: logger.child('skills') });
+  const mcpPool =
+    options.mcpPool ??
+    new McpPoolService({ getConfig, logger: logger.child('mcp-pool') });
   const toolRegistry =
     options.toolRegistry ??
-    new ToolRegistryService({
-      getConfig,
-      env,
-      logger: logger.child('tools'),
-    });
+    new ToolRegistryService(
+      {
+        getConfig,
+        env,
+        logger: logger.child('tools'),
+      },
+      {
+        auditService,
+        skillsService,
+        mcpPool,
+      },
+    );
 
   const gatewayApp = createGatewayApp({
     env,
@@ -312,6 +345,9 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
     configStore,
     db,
     oauthStore,
+    auditService,
+    skillsService,
+    mcpPool,
     toolRegistry,
     logger,
   });
@@ -321,6 +357,9 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
     configStore,
     db,
     oauthStore,
+    auditService,
+    skillsService,
+    mcpPool,
     toolRegistry,
     logger,
   });

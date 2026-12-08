@@ -163,7 +163,7 @@ export function createMcpGatewayRouter(options: McpGatewayRouterOptions): Router
     }
 
     if (method === 'tools/list') {
-      const tools = options.toolRegistry.listTools(profileName);
+      const tools = await options.toolRegistry.listTools(profileName);
       jsonRpcResult(res, id, { tools });
       return;
     }
@@ -187,6 +187,7 @@ export function createMcpGatewayRouter(options: McpGatewayRouterOptions): Router
         const result = await options.toolRegistry.callTool(name, toolArgs, {
           profileName,
           clientId: req.oauthAuth?.clientId,
+          ip: req.ip ?? req.socket?.remoteAddress,
         });
         jsonRpcResult(res, id, result);
       } catch (error) {

@@ -1,12 +1,21 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { resolveCodingMode, resolveProfile } from '../../core/config.store.js';
+import { z } from 'zod';
+import type { AuditService } from '../../core/audit.service.js';
+import {
+  resolveCodingMode,
+  resolveProfile,
+  type HubConfig,
+  type ProfileConfig,
+} from '../../core/config.store.js';
 import { redactText } from '../../core/logger.js';
 import { createFileTools, type FileToolsOptions } from '../dev-tools/file.tools.js';
 import { createGitTools } from '../dev-tools/git.tools.js';
 import { createShellTools, ShellJobManager } from '../dev-tools/shell.tools.js';
 import {
   errorResult,
+  formatZodError,
+  textResult,
   truncateUtf8,
   type DevToolsRuntime,
   type RegisteredTool,
@@ -15,6 +24,12 @@ import {
   type ToolExecutionContext,
 } from '../dev-tools/tool.util.js';
 import { assertInWorkspace } from '../dev-tools/workspace.guard.js';
+import {
+  McpPoolService,
+  parseNamespacedToolName,
+  sanitizeServerId,
+} from '../mcp-pool/mcp-pool.service.js';
+import { createSkillTools, SkillsService } from '../skills/skills.service.js';
 
 export const MAX_INSTRUCTIONS_BYTES = 8 * 1024;
 
@@ -38,22 +53,187 @@ export class ToolAccessError extends Error {
 export interface ToolRegistryOptions {
   shellJobManager?: ShellJobManager;
   fileToolsOptions?: FileToolsOptions;
+  skillsService?: SkillsService;
+  mcpPool?: McpPoolService;
+  auditService?: AuditService;
+}
+
+interface CatalogToolEntry extends ListedMcpTool {
+  category: 'builtin' | 'skill' | 'external';
+  serverId?: string;
+}
+
+const META_TOOL_NAMES = [
+  'hub_discover_tools',
+  'hub_get_tool_schema',
+  'hub_invoke_tool',
+] as const;
+
+const META_TOOL_SET = new Set<string>(META_TOOL_NAMES);
+
+const META_TOOLS: ListedMcpTool[] = [
+  {
+    name: 'hub_discover_tools',
+    description:
+      'Discover enabled Hub tools (built-in dev tools, skills, and external MCP tools) with optional query, category, or serverId filters.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Optional case-insensitive search substring.' },
+        category: {
+          type: 'string',
+          enum: ['all', 'builtin', 'skill', 'external'],
+          description: 'Filter by tool category.',
+        },
+        serverId: {
+          type: 'string',
+          description: 'Filter external MCP tools by serverId.',
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: 'hub_get_tool_schema',
+    description:
+      'Fetch the full JSON inputSchema and annotations for a specific authorized tool before invoking it via hub_invoke_tool.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        toolName: { type: 'string', description: 'Exact tool name returned by hub_discover_tools.' },
+      },
+      required: ['toolName'],
+      additionalProperties: false,
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: 'hub_invoke_tool',
+    description:
+      'Invoke any authorized Hub tool (built-in, skill, or external MCP tool) by name with its arguments object.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        toolName: { type: 'string', description: 'Exact authorized tool name to invoke.' },
+        arguments: {
+          type: 'object',
+          description: 'Arguments object matching the target tool inputSchema.',
+          additionalProperties: true,
+        },
+      },
+      required: ['toolName'],
+      additionalProperties: false,
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
+  },
+];
+
+const discoverArgsSchema = z.object({
+  query: z.string().optional(),
+  category: z.enum(['all', 'builtin', 'skill', 'external']).default('all'),
+  serverId: z.string().optional(),
+});
+
+const getSchemaArgsSchema = z.object({
+  toolName: z.string().min(1),
+});
+
+const invokeToolArgsSchema = z.object({
+  toolName: z.string().min(1),
+  arguments: z.record(z.unknown()).default({}),
+});
+
+function summarizeResult(result: ToolCallResult): { resultSummary?: string; error?: string } {
+  const textParts: string[] = [];
+  let imageCount = 0;
+  let audioCount = 0;
+  let resourceCount = 0;
+
+  for (const block of result.content) {
+    if (block.type === 'text') {
+      textParts.push(block.text);
+    } else if (block.type === 'image') {
+      imageCount++;
+    } else if (block.type === 'audio') {
+      audioCount++;
+    } else if (block.type === 'resource') {
+      resourceCount++;
+    }
+  }
+
+  const extras: string[] = [];
+  if (imageCount > 0) extras.push(`${imageCount} image(s)`);
+  if (audioCount > 0) extras.push(`${audioCount} audio(s)`);
+  if (resourceCount > 0) extras.push(`${resourceCount} resource(s)`);
+
+  const joinedText = textParts.join('\n').trim();
+  const combined =
+    joinedText && extras.length > 0
+      ? `${joinedText} [${extras.join(', ')}]`
+      : joinedText || extras.join(', ') || '(empty)';
+
+  if (result.isError) {
+    return { error: combined };
+  }
+  return { resultSummary: combined };
+}
+
+function isExternalToolAllowed(
+  whitelist: '*' | string[],
+  rawToolName: string,
+  namespacedName: string,
+): boolean {
+  if (whitelist === '*') return true;
+  return whitelist.includes(rawToolName) || whitelist.includes(namespacedName);
 }
 
 export class ToolRegistryService {
   private readonly runtime: DevToolsRuntime;
   private readonly shellJobManager: ShellJobManager;
+  private readonly skillsService: SkillsService;
+  private readonly mcpPool: McpPoolService;
+  private readonly auditService?: AuditService;
   private readonly tools = new Map<string, RegisteredTool>();
 
   constructor(runtime: DevToolsRuntime, options: ToolRegistryOptions = {}) {
     this.runtime = runtime;
     const { tools: shellTools, jobManager } = createShellTools(runtime, options.shellJobManager);
     this.shellJobManager = jobManager;
+    this.skillsService =
+      options.skillsService ??
+      new SkillsService({
+        getConfig: runtime.getConfig,
+        logger: runtime.logger.child('skills'),
+      });
+    this.mcpPool =
+      options.mcpPool ??
+      new McpPoolService({
+        getConfig: runtime.getConfig,
+        logger: runtime.logger.child('mcp-pool'),
+      });
+    this.auditService = options.auditService;
 
     const allTools: RegisteredTool[] = [
       ...createFileTools(runtime, options.fileToolsOptions),
       ...createGitTools(runtime),
       ...shellTools,
+      ...createSkillTools(this.skillsService, runtime),
     ];
 
     for (const tool of allTools) {
@@ -61,22 +241,256 @@ export class ToolRegistryService {
     }
   }
 
-  listTools(profileName?: string): ListedMcpTool[] {
+  private resolveActiveProfileName(config: HubConfig, profileName?: string): string {
+    return profileName && config.profiles[profileName] ? profileName : config.activeProfile;
+  }
+
+  private resolveExternalTarget(
+    config: HubConfig,
+    profile: ProfileConfig,
+    namespacedName: string,
+  ): { serverId: string; rawToolName: string } | undefined {
+    const parsed = parseNamespacedToolName(namespacedName);
+    if (!parsed) return undefined;
+
+    for (const [serverId, serverCfg] of Object.entries(config.externalMcps)) {
+      if (serverCfg.enabled === false) continue;
+      if (sanitizeServerId(serverId) !== parsed.safeServerId) continue;
+      const whitelist = profile.enabledMcpServers[serverId];
+      if (!whitelist) continue;
+      if (!isExternalToolAllowed(whitelist, parsed.rawToolName, namespacedName)) continue;
+      return { serverId, rawToolName: parsed.rawToolName };
+    }
+
+    return undefined;
+  }
+
+  /**
+   * Resolves the full authorized catalog (built-in dev tools, skill tools, and
+   * whitelisted external MCP tools) for the target profile, independent of
+   * `exposeMode`.
+   */
+  async resolveEnabledCatalog(profileName?: string): Promise<CatalogToolEntry[]> {
     const config = this.runtime.getConfig();
     const profile = resolveProfile(config, profileName);
-    const allowed = new Set(profile.enabledBuiltinTools);
+    const allowedBuiltins = new Set(profile.enabledBuiltinTools);
+    const allowAllBuiltins = allowedBuiltins.has('*');
 
-    const listed: ListedMcpTool[] = [];
+    const catalog: CatalogToolEntry[] = [];
     for (const tool of this.tools.values()) {
-      if (!allowed.has(tool.name)) continue;
-      listed.push({
+      if (!allowAllBuiltins && !allowedBuiltins.has(tool.name)) continue;
+      catalog.push({
         name: tool.name,
         description: tool.description,
         inputSchema: tool.inputSchema,
         annotations: tool.annotations,
+        category: tool.name.startsWith('skill_') ? 'skill' : 'builtin',
       });
     }
-    return listed;
+
+    const externalEntries = Object.entries(profile.enabledMcpServers);
+    if (externalEntries.length > 0) {
+      const serverResults = await Promise.all(
+        externalEntries.map(async ([serverId, whitelist]) => {
+          if (Array.isArray(whitelist) && whitelist.length === 0) return [];
+          const serverCfg = config.externalMcps[serverId];
+          if (!serverCfg || serverCfg.enabled === false) return [];
+
+          try {
+            const tools = await this.mcpPool.listToolsForServer(serverId);
+            return tools
+              .filter((tool) => isExternalToolAllowed(whitelist, tool.rawName, tool.name))
+              .map<CatalogToolEntry>((tool) => ({
+                name: tool.name,
+                description: tool.description,
+                inputSchema: tool.inputSchema,
+                annotations: tool.annotations,
+                category: 'external',
+                serverId,
+              }));
+          } catch (error) {
+            this.runtime.logger.warn('failed to list tools from external MCP server', {
+              serverId,
+              error: redactText(error instanceof Error ? error.message : String(error)),
+            });
+            return [];
+          }
+        }),
+      );
+
+      for (const list of serverResults) {
+        catalog.push(...list);
+      }
+    }
+
+    return catalog;
+  }
+
+  async listTools(profileName?: string): Promise<ListedMcpTool[]> {
+    const config = this.runtime.getConfig();
+    if (config.exposeMode === 'meta') {
+      return META_TOOLS;
+    }
+
+    const catalog = await this.resolveEnabledCatalog(profileName);
+    return catalog.map(({ name, description, inputSchema, annotations }) => ({
+      name,
+      description,
+      inputSchema,
+      annotations,
+    }));
+  }
+
+  private async executeUnderlyingTool(
+    toolName: string,
+    args: Record<string, unknown>,
+    context: ToolExecutionContext,
+  ): Promise<{ result: ToolCallResult; serverId?: string }> {
+    const config = this.runtime.getConfig();
+    const profile = resolveProfile(config, context.profileName);
+
+    const builtin = this.tools.get(toolName);
+    if (builtin) {
+      if (
+        !profile.enabledBuiltinTools.includes('*') &&
+        !profile.enabledBuiltinTools.includes(toolName)
+      ) {
+        throw new ToolAccessError(
+          toolName,
+          `Tool "${toolName}" is not enabled in the active profile`,
+        );
+      }
+      const result = await builtin.handler(args, context);
+      return { result };
+    }
+
+    const externalTarget = this.resolveExternalTarget(config, profile, toolName);
+    if (externalTarget) {
+      const result = await this.mcpPool.callServerTool(
+        externalTarget.serverId,
+        externalTarget.rawToolName,
+        args,
+      );
+      return { result, serverId: externalTarget.serverId };
+    }
+
+    const parsed = parseNamespacedToolName(toolName);
+    if (parsed) {
+      const configuredServer = Object.keys(config.externalMcps).find(
+        (id) => sanitizeServerId(id) === parsed.safeServerId,
+      );
+      if (configuredServer) {
+        throw new ToolAccessError(
+          toolName,
+          `Tool "${toolName}" is disabled or not permitted in the active profile`,
+        );
+      }
+    }
+
+    throw new ToolAccessError(toolName, `Unknown tool: ${toolName}`);
+  }
+
+  private async executeMetaTool(
+    name: string,
+    args: Record<string, unknown>,
+    context: ToolExecutionContext,
+  ): Promise<{ result: ToolCallResult; serverId?: string }> {
+    if (name === 'hub_discover_tools') {
+      const parsed = discoverArgsSchema.safeParse(args ?? {});
+      if (!parsed.success) return { result: errorResult(formatZodError(parsed.error)) };
+
+      let items = await this.resolveEnabledCatalog(context.profileName);
+      if (parsed.data.category !== 'all') {
+        items = items.filter((item) => item.category === parsed.data.category);
+      }
+      if (parsed.data.serverId) {
+        const targetServer = parsed.data.serverId.trim();
+        const safeTarget = sanitizeServerId(targetServer);
+        items = items.filter(
+          (item) =>
+            item.serverId === targetServer ||
+            (item.serverId !== undefined && sanitizeServerId(item.serverId) === safeTarget),
+        );
+      }
+      if (parsed.data.query) {
+        const needle = parsed.data.query.trim().toLowerCase();
+        items = items.filter(
+          (item) =>
+            item.name.toLowerCase().includes(needle) ||
+            item.description.toLowerCase().includes(needle) ||
+            (item.serverId?.toLowerCase().includes(needle) ?? false),
+        );
+      }
+
+      const payload = {
+        total: items.length,
+        tools: items.map((item) => ({
+          name: item.name,
+          category: item.category,
+          ...(item.serverId ? { serverId: item.serverId } : {}),
+          description: item.description,
+          annotations: item.annotations,
+        })),
+      };
+      return { result: textResult(JSON.stringify(payload, null, 2)) };
+    }
+
+    if (name === 'hub_get_tool_schema') {
+      const parsed = getSchemaArgsSchema.safeParse(args ?? {});
+      if (!parsed.success) return { result: errorResult(formatZodError(parsed.error)) };
+
+      const targetName = parsed.data.toolName;
+      if (META_TOOL_SET.has(targetName)) {
+        throw new ToolAccessError(
+          targetName,
+          `Tool "${targetName}" is a meta router tool and cannot be inspected here`,
+        );
+      }
+
+      const catalog = await this.resolveEnabledCatalog(context.profileName);
+      const found = catalog.find((item) => item.name === targetName);
+      if (!found) {
+        throw new ToolAccessError(
+          targetName,
+          `Tool "${targetName}" is unknown or not enabled in the active profile`,
+        );
+      }
+
+      return {
+        result: textResult(
+          JSON.stringify(
+            {
+              name: found.name,
+              category: found.category,
+              ...(found.serverId ? { serverId: found.serverId } : {}),
+              description: found.description,
+              inputSchema: found.inputSchema,
+              annotations: found.annotations,
+            },
+            null,
+            2,
+          ),
+        ),
+        ...(found.serverId ? { serverId: found.serverId } : {}),
+      };
+    }
+
+    if (name === 'hub_invoke_tool') {
+      const parsed = invokeToolArgsSchema.safeParse(args ?? {});
+      if (!parsed.success) return { result: errorResult(formatZodError(parsed.error)) };
+
+      const targetName = parsed.data.toolName;
+      if (META_TOOL_SET.has(targetName)) {
+        throw new ToolAccessError(
+          targetName,
+          `Meta tool "${targetName}" cannot be invoked recursively`,
+        );
+      }
+
+      return this.executeUnderlyingTool(targetName, parsed.data.arguments, context);
+    }
+
+    throw new ToolAccessError(name, `Unknown meta tool: ${name}`);
   }
 
   async callTool(
@@ -84,26 +498,85 @@ export class ToolRegistryService {
     args: Record<string, unknown>,
     context: ToolExecutionContext = {},
   ): Promise<ToolCallResult> {
+    const started = Date.now();
     const config = this.runtime.getConfig();
-    const profile = resolveProfile(config, context.profileName);
-
-    const tool = this.tools.get(name);
-    if (!tool) {
-      throw new ToolAccessError(name, `Unknown tool: ${name}`);
-    }
-    if (!profile.enabledBuiltinTools.includes(name)) {
-      throw new ToolAccessError(
-        name,
-        `Tool "${name}" is not enabled in the active profile`,
-      );
-    }
+    const activeProfileName = this.resolveActiveProfileName(config, context.profileName);
+    let resolvedServerId: string | undefined;
 
     try {
-      return await tool.handler(args, context);
+      let execution: { result: ToolCallResult; serverId?: string };
+      if (config.exposeMode === 'meta') {
+        if (!META_TOOL_SET.has(name)) {
+          throw new ToolAccessError(
+            name,
+            `Hub is in exposeMode="meta"; call hub_discover_tools / hub_get_tool_schema / hub_invoke_tool instead of "${name}"`,
+          );
+        }
+        execution = await this.executeMetaTool(name, args, context);
+      } else {
+        if (META_TOOL_SET.has(name)) {
+          throw new ToolAccessError(
+            name,
+            `Meta tool "${name}" is only available when exposeMode="meta"`,
+          );
+        }
+        execution = await this.executeUnderlyingTool(name, args, context);
+      }
+
+      resolvedServerId = execution.serverId;
+      const summary = summarizeResult(execution.result);
+      const ok = execution.result.isError !== true;
+
+      this.auditService?.record({
+        level: ok ? 'info' : 'warn',
+        event: 'tools/call',
+        toolName: name,
+        ...(resolvedServerId ? { serverId: resolvedServerId } : {}),
+        profile: activeProfileName,
+        ...(context.clientId ? { clientId: context.clientId } : {}),
+        ...(context.ip ? { ip: context.ip } : {}),
+        ok,
+        durationMs: Date.now() - started,
+        args,
+        ...(summary.resultSummary ? { resultSummary: summary.resultSummary } : {}),
+        ...(summary.error ? { error: summary.error } : {}),
+      });
+
+      return execution.result;
     } catch (error) {
+      if (error instanceof ToolAccessError) {
+        this.auditService?.record({
+          level: 'warn',
+          event: 'tools/call',
+          toolName: name,
+          ...(resolvedServerId ? { serverId: resolvedServerId } : {}),
+          profile: activeProfileName,
+          ...(context.clientId ? { clientId: context.clientId } : {}),
+          ...(context.ip ? { ip: context.ip } : {}),
+          ok: false,
+          durationMs: Date.now() - started,
+          args,
+          error: error.message,
+        });
+        throw error;
+      }
+
       const msg = redactText(error instanceof Error ? error.message : String(error));
       this.runtime.logger.error('tool execution threw unexpected error', {
         toolName: name,
+        error: msg,
+      });
+      this.auditService?.record({
+        level: 'error',
+        event: 'tools/call',
+        toolName: name,
+        ...(resolvedServerId ? { serverId: resolvedServerId } : {}),
+        profile: activeProfileName,
+        ...(context.clientId ? { clientId: context.clientId } : {}),
+        ...(context.ip ? { ip: context.ip } : {}),
+        ok: false,
+        durationMs: Date.now() - started,
+        args,
         error: msg,
       });
       return errorResult(`Tool "${name}" failed: ${msg}`);
@@ -112,9 +585,9 @@ export class ToolRegistryService {
 
   buildInstructions(profileName?: string, skillIndexPrompt?: string): string {
     const config = this.runtime.getConfig();
+    const profile = resolveProfile(config, profileName);
     const codingMode = resolveCodingMode(config, profileName);
-    const activeProfileName =
-      profileName && config.profiles[profileName] ? profileName : config.activeProfile;
+    const activeProfileName = this.resolveActiveProfileName(config, profileName);
 
     const modeSection =
       codingMode === 'direct'
@@ -164,7 +637,7 @@ export class ToolRegistryService {
 
     const workspaceSection = [
       '## Configured Workspaces',
-      `Active Profile: ${activeProfileName} (codingMode=${codingMode})`,
+      `Active Profile: ${activeProfileName} (codingMode=${codingMode}, exposeMode=${config.exposeMode})`,
       roots.length > 0
         ? roots.map((r) => `- ${r}`).join('\n')
         : '- (none configured; configure workspaceRoots in Admin console)',
@@ -179,8 +652,22 @@ export class ToolRegistryService {
       workspaceSection,
     ];
 
-    if (skillIndexPrompt && skillIndexPrompt.trim() !== '') {
-      sections.push(skillIndexPrompt.trim());
+    if (config.exposeMode === 'meta') {
+      sections.push(
+        [
+          '## Meta Tool Routing (exposeMode: meta)',
+          '- Use `hub_discover_tools` to search available tools, `hub_get_tool_schema` to inspect parameter schemas, and `hub_invoke_tool` to execute any authorized tool.',
+        ].join('\n'),
+      );
+    }
+
+    const resolvedSkillPrompt =
+      skillIndexPrompt !== undefined
+        ? skillIndexPrompt
+        : this.skillsService.buildSkillIndexPrompt(profile.enabledSkills);
+
+    if (resolvedSkillPrompt.trim() !== '') {
+      sections.push(resolvedSkillPrompt.trim());
     }
 
     return truncateUtf8(
@@ -194,7 +681,19 @@ export class ToolRegistryService {
     return this.shellJobManager;
   }
 
+  getSkillsService(): SkillsService {
+    return this.skillsService;
+  }
+
+  getMcpPool(): McpPoolService {
+    return this.mcpPool;
+  }
+
+  getAuditService(): AuditService | undefined {
+    return this.auditService;
+  }
+
   async dispose(): Promise<void> {
-    await this.shellJobManager.dispose();
+    await Promise.all([this.shellJobManager.dispose(), this.mcpPool.dispose()]);
   }
 }
