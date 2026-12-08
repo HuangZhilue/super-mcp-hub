@@ -96,7 +96,27 @@ export function isProcessAlive(pid: number): boolean {
 /**
  * Registers a shutdown hook that kills every tracked child tree once the host
  * process exits — required so `npm run dev` never leaves MCP servers running.
+ *
+ * All reapers share a single `process` 'exit' listener: spawning one reaper per
+ * pool/shell service must not trip Node's MaxListeners warning.
  */
+const activeReapers = new Set<() => void>();
+let exitHookInstalled = false;
+
+function installExitHook(): void {
+  if (exitHookInstalled) return;
+  exitHookInstalled = true;
+  process.once('exit', () => {
+    for (const onExit of [...activeReapers]) {
+      try {
+        onExit();
+      } catch {
+        /* best effort during process exit */
+      }
+    }
+  });
+}
+
 export function createProcessReaper(): {
   track(pid: number): void;
   untrack(pid: number): void;
@@ -123,8 +143,8 @@ export function createProcessReaper(): {
       if (!isProcessAlive(pid)) continue;
       try {
         if (process.platform === 'win32') {
-                  // Async spawn is impossible during 'exit'; the sync variant is required.
-                  spawnSync('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+          // Async spawn is impossible during 'exit'; the sync variant is required.
+          spawnSync('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
         } else {
           try {
             process.kill(-pid, 'SIGKILL');
@@ -139,7 +159,8 @@ export function createProcessReaper(): {
     pids.clear();
   };
 
-  process.once('exit', onExit);
+  activeReapers.add(onExit);
+  installExitHook();
 
   return {
     track: (pid: number) => {
@@ -151,7 +172,7 @@ export function createProcessReaper(): {
     list: () => [...pids],
     killAll,
     dispose: () => {
-      process.removeListener('exit', onExit);
+      activeReapers.delete(onExit);
       pids.clear();
     },
   };

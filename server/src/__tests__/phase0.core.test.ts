@@ -608,11 +608,16 @@ describe('dual-port isolation', () => {
   it('serves the admin namespace only on the admin app', async () => {
     const { admin } = apps();
     const res = await request(admin).get('/api/admin/overview');
-    // No admin routes are implemented in Phase 0, but the namespace is reachable.
-    expect(res.status).toBe(404);
-    expect(res.body.error).toBe('not_found');
-    expect(res.body.path).toBeUndefined();
-    expect(res.body.message).toMatch(/no admin route/);
+      // Phase 5 implements the real admin namespace on the loopback app.
+      expect(res.status).toBe(200);
+      expect(res.body.status).toBe('ok');
+      expect(res.body.ports).toMatchObject({ gateway: 3333, admin: 3334 });
+
+      // Unknown admin routes still answer with a structured 404.
+      const missing = await request(admin).get('/api/admin/does-not-exist');
+      expect(missing.status).toBe(404);
+      expect(missing.body.error).toBe('not_found');
+      expect(missing.body.message).toMatch(/no admin route/);
   });
 
   it('keeps the two app instances fully independent', async () => {

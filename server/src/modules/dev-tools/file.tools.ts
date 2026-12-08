@@ -944,6 +944,7 @@ export function createFileTools(
             source: 'fs_edit',
             filePath: realPath,
             diffText,
+            meta: { beforeText: originalContent, afterText: workingContent },
           });
           if (reviewUrl) {
             reviewNote = `\n\nReview link: ${reviewUrl}`;

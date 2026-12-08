@@ -1,163 +1,188 @@
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-import { getEnv, EnvValidationError, type HubEnv } from './core/env.js';
 import { ConfigStore, ConfigValidationError, type HubConfig } from './core/config.store.js';
 import { HubDatabase } from './core/db.js';
+import { EnvValidationError, getEnv, type HubEnv } from './core/env.js';
+import { createLogger } from './core/logger.js';
+import {
+  DoctorService,
+  type DoctorCheck,
+  type DoctorReport,
+  type DoctorStatus,
+} from './modules/doctor/doctor.service.js';
+import { McpPoolService } from './modules/mcp-pool/mcp-pool.service.js';
 
 /**
- * Phase 0 `doctor`: validates the local foundation (env → config → SQLite) and
- * prints a structured report. The full network / OAuth / MCP health engine
- * lands in Phase 5; this entry point keeps `npm run doctor` usable from day one.
+ * `npm run doctor` — Phase 5 one-click health report.
+ *
+ * Runs the shared `DoctorService` engine (the same code path as
+ * `GET /api/admin/doctor`) and prints a colour-coded terminal report.
  */
 
-type CheckStatus = 'ok' | 'warn' | 'fail';
+export const ANSI = {
+  reset: '\u001b[0m',
+  bold: '\u001b[1m',
+  dim: '\u001b[2m',
+  red: '\u001b[31m',
+  green: '\u001b[32m',
+  yellow: '\u001b[33m',
+  cyan: '\u001b[36m',
+  gray: '\u001b[90m',
+} as const;
 
-interface CheckResult {
-  id: string;
-  label: string;
-  status: CheckStatus;
-  detail: string;
+const STATUS_STYLE: Record<DoctorStatus, { icon: string; color: string; label: string }> = {
+  pass: { icon: '✔', color: ANSI.green, label: 'PASS' },
+  warn: { icon: '▲', color: ANSI.yellow, label: 'WARN' },
+  fail: { icon: '✖', color: ANSI.red, label: 'FAIL' },
+};
+
+export interface DoctorCliOptions {
+  color?: boolean;
+  /** Skip the public HTTPS probe (offline / CI). */
+  offline?: boolean;
+  env?: HubEnv;
+  config?: HubConfig;
+  db?: HubDatabase;
+  mcpPool?: McpPoolService;
 }
 
-const ICONS: Record<CheckStatus, string> = { ok: '[ OK ]', warn: '[WARN]', fail: '[FAIL]' };
+export interface DoctorCliResult {
+  ok: boolean;
+  report: DoctorReport;
+  lines: string[];
+}
 
-function checkNodeVersion(): CheckResult {
-  const required: [number, number] = [22, 13];
-  const current = process.versions.node.split('.').map((part) => Number(part));
-  const major = current[0] ?? 0;
-  const minor = current[1] ?? 0;
-  const ok = major > required[0] || (major === required[0] && minor >= required[1]);
+function paint(text: string, color: string, enabled: boolean): string {
+  return enabled ? `${color}${text}${ANSI.reset}` : text;
+}
+
+export function formatCheck(check: DoctorCheck, color: boolean): string[] {
+  const style = STATUS_STYLE[check.status];
+  const head = `${paint(`${style.icon} ${style.label}`, style.color, color)}  ${paint(
+    check.name,
+    ANSI.bold,
+    color,
+  )}`;
+  const lines = [`${head}${paint(`  · ${check.detail}`, ANSI.dim, color)}`];
+  if (check.hint) lines.push(`          ${paint(`↳ ${check.hint}`, ANSI.gray, color)}`);
+  return lines;
+}
+
+export function formatReport(report: DoctorReport, color: boolean): string[] {
+  const lines: string[] = [];
+  lines.push(paint('Super MCP Hub — doctor 一键体检', ANSI.bold + ANSI.cyan, color));
+  lines.push(paint(`root: ${path.resolve(process.cwd())}`, ANSI.gray, color));
+  lines.push(paint('-'.repeat(78), ANSI.gray, color));
+  for (const check of report.checks) {
+    lines.push(...formatCheck(check, color));
+  }
+  lines.push(paint('-'.repeat(78), ANSI.gray, color));
+
+  const overallColor =
+    report.overall === 'pass' ? ANSI.green : report.overall === 'warn' ? ANSI.yellow : ANSI.red;
+  lines.push(
+    `${paint(`总体结果: ${report.overall.toUpperCase()}`, ANSI.bold + overallColor, color)}  ${paint(
+      `${report.summary.pass} pass · ${report.summary.warn} warn · ${report.summary.fail} fail · ${report.durationMs}ms`,
+      ANSI.dim,
+      color,
+    )}`,
+  );
+  return lines;
+}
+
+function singleCheckReport(
+  id: string,
+  name: string,
+  detail: string,
+  hint: string,
+): DoctorReport {
   return {
-    id: 'node',
-    label: 'Node.js runtime',
-    status: ok ? 'ok' : 'fail',
-    detail: `v${process.versions.node} (requires >= ${required[0]}.${required[1]})`,
+    overall: 'fail',
+    checkedAt: Date.now(),
+    durationMs: 0,
+    checks: [{ id, name, status: 'fail', detail, hint }],
+    summary: { pass: 0, warn: 0, fail: 1 },
   };
 }
 
-function checkEnv(): { check: CheckResult; env?: HubEnv } {
-  try {
-    const env = getEnv();
-    const missingSecrets = [
-      env.oauthClientId ? null : 'OAUTH_CLIENT_ID',
-      env.hubMasterPassword ? null : 'HUB_MASTER_PASSWORD',
-    ].filter((item): item is string => item !== null);
+export async function runDoctor(options: DoctorCliOptions = {}): Promise<DoctorCliResult> {
+  const color = options.color ?? (process.stdout.isTTY === true && process.env.NO_COLOR === undefined);
 
-    return {
-      env,
-      check: {
-        id: 'env',
-        label: 'Environment variables (.env)',
-        status: missingSecrets.length === 0 ? 'ok' : 'warn',
-        detail:
-          missingSecrets.length === 0
-            ? `public=${env.hubPublicUrl} gateway=${env.gatewayPort} admin=${env.adminPort}`
-            : `optional not set yet: ${missingSecrets.join(', ')} (needed from Phase 1)`,
-      },
-    };
+  let env: HubEnv;
+  try {
+    env = options.env ?? getEnv();
   } catch (error) {
+    // Even a broken .env must produce a report instead of a crash.
     const detail =
-      error instanceof EnvValidationError ? error.issues.join('; ') : error instanceof Error ? error.message : String(error);
-    return { check: { id: 'env', label: 'Environment variables (.env)', status: 'fail', detail } };
+      error instanceof EnvValidationError ? error.issues.join('; ') : String(error);
+    const report = singleCheckReport(
+      'env',
+      '环境变量 (.env)',
+      detail,
+      '复制 .env.example 为 .env 并填写 HUB_PUBLIC_URL / 密钥。',
+    );
+    return { ok: false, report, lines: formatReport(report, color) };
   }
-}
 
-async function checkConfig(env?: HubEnv): Promise<{ check: CheckResult; config?: HubConfig }> {
-  try {
-    const store = new ConfigStore({ configPath: env?.configPath ?? getEnv().configPath });
-    const { created } = await store.ensureInitialized();
-    const config = await store.load();
-    const active = config.profiles[config.activeProfile];
-    return {
-      config,
-      check: {
-        id: 'config',
-        label: `hub.config.json${created ? ' (initialised)' : ''}`,
-        status: config.workspaceRoots.length === 0 ? 'warn' : 'ok',
-        detail: `${store.configPath} · exposeMode=${config.exposeMode} codingMode=${config.codingMode} profile=${config.activeProfile} tools=${active?.enabledBuiltinTools.length ?? 0}${
-          config.workspaceRoots.length === 0 ? ' · workspaceRoots is empty' : ''
-        }`,
-      },
-    };
-  } catch (error) {
-    const detail =
-      error instanceof ConfigValidationError ? error.issues.join('; ') : error instanceof Error ? error.message : String(error);
-    return { check: { id: 'config', label: 'hub.config.json', status: 'fail', detail } };
-  }
-}
-
-function checkDatabase(env?: HubEnv): CheckResult {
-  let db: HubDatabase | undefined;
-  try {
-    db = new HubDatabase({ dbPath: env?.dbPath });
-    const schema = db.verifySchema();
-    const stats = db.stats();
-    if (!schema.ok) {
-      return {
-        id: 'sqlite',
-        label: 'SQLite (node:sqlite)',
-        status: 'fail',
-        detail: `missing tables: ${schema.missing.join(', ')}`,
-      };
+  let config: HubConfig;
+  if (options.config) {
+    config = options.config;
+  } else {
+    const store = new ConfigStore({ configPath: env.configPath });
+    try {
+      config = (await store.ensureInitialized()).config;
+    } catch (error) {
+      const detail =
+        error instanceof ConfigValidationError ? error.issues.join('; ') : String(error);
+      const report = singleCheckReport(
+        'config',
+        'hub.config.json',
+        detail,
+        '修正 JSON 语法或字段类型后重试。',
+      );
+      return { ok: false, report, lines: formatReport(report, color) };
     }
-    return {
-      id: 'sqlite',
-      label: 'SQLite (node:sqlite)',
-      status: 'ok',
-      detail: `${db.dbPath} · ${stats.map((row) => `${row.table}=${row.rows}`).join(' ')}`,
-    };
-  } catch (error) {
-    return {
-      id: 'sqlite',
-      label: 'SQLite (node:sqlite)',
-      status: 'fail',
-      detail: error instanceof Error ? error.message : String(error),
-    };
-  } finally {
-    db?.close();
   }
-}
 
-function checkPortIsolation(): CheckResult {
+  const ownedDbs: HubDatabase[] = [];
+  const ownedPools: McpPoolService[] = [];
+  let db = options.db;
+  if (!db) {
+    db = new HubDatabase({ dbPath: env.dbPath });
+    ownedDbs.push(db);
+  }
+  let mcpPool = options.mcpPool;
+  if (!mcpPool) {
+    mcpPool = new McpPoolService({
+      getConfig: () => config,
+      logger: createLogger({ level: 'error', sink: () => {} }),
+    });
+    ownedPools.push(mcpPool);
+  }
+
   try {
-    const env = getEnv();
-    return {
-      id: 'ports',
-      label: 'Dual-port isolation',
-      status: env.gatewayPort === env.adminPort ? 'fail' : 'ok',
-      detail: `gateway=${env.gatewayPort} (FRP-facing) · admin=${env.adminPort} (loopback only)`,
-    };
-  } catch {
-    return { id: 'ports', label: 'Dual-port isolation', status: 'fail', detail: 'cannot resolve ports from env' };
+    const doctor = new DoctorService({
+      env,
+      getConfig: () => config,
+      db,
+      mcpPool,
+      logger: createLogger({ level: 'error', sink: () => {} }),
+      ...(options.offline ? { skipNetwork: true } : {}),
+    });
+    const report = await doctor.run();
+    return { ok: report.overall !== 'fail', report, lines: formatReport(report, color) };
+  } finally {
+    await Promise.all(ownedPools.map((pool) => pool.dispose().catch(() => {})));
+    for (const owned of ownedDbs) owned.close();
   }
-}
-
-export async function runDoctor(): Promise<{ ok: boolean; results: CheckResult[] }> {
-  const nodeCheck = checkNodeVersion();
-  const { check: envCheck, env } = checkEnv();
-  const { check: configCheck } = await checkConfig(env);
-
-  const results: CheckResult[] = [nodeCheck, envCheck, checkPortIsolation(), configCheck, checkDatabase(env)];
-  const ok = results.every((result) => result.status !== 'fail');
-  return { ok, results };
 }
 
 async function main(): Promise<void> {
-  const started = Date.now();
-  const { ok, results } = await runDoctor();
-
-  console.log('Super MCP Hub — doctor (Phase 0 foundation checks)');
-  console.log(`root: ${path.resolve(process.cwd())}`);
-  console.log('-'.repeat(72));
-  for (const result of results) {
-    console.log(`${ICONS[result.status]} ${result.label}: ${result.detail}`);
-  }
-  console.log('-'.repeat(72));
-  console.log(`${ok ? 'PASS' : 'FAIL'} · ${results.filter((r) => r.status === 'ok').length} ok, ${
-    results.filter((r) => r.status === 'warn').length
-  } warn, ${results.filter((r) => r.status === 'fail').length} fail · ${Date.now() - started}ms`);
-
+  const args = new Set(process.argv.slice(2));
+  const color = !args.has('--no-color') && process.env.NO_COLOR === undefined;
+  const { ok, lines } = await runDoctor({ color, offline: args.has('--offline') });
+  console.log(lines.join('\n'));
   process.exit(ok ? 0 : 1);
 }
 

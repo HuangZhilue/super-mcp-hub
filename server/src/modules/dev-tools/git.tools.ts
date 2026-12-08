@@ -282,6 +282,7 @@ export function createGitTools(runtime: DevToolsRuntime): RegisteredTool[] {
             repoPath: gitRoot,
             ...(filePath ? { filePath: resolveRepoSubpath(runtime, gitRoot, filePath) } : {}),
             diffText,
+            meta: { staged },
           });
           if (reviewUrl) {
             reviewNote = `\n\nReview link: ${reviewUrl}`;

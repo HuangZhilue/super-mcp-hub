@@ -1,4 +1,5 @@
 import express, { type Express, type NextFunction, type Request, type Response } from 'express';
+import fs from 'node:fs';
 import type { Server } from 'node:http';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -8,11 +9,16 @@ import { getEnv, type HubEnv } from './core/env.js';
 import { ConfigStore, getConfigStore, type HubConfig } from './core/config.store.js';
 import { HubDatabase, getDb, type HubDatabase as HubDatabaseType } from './core/db.js';
 import { createLogger, rootLogger, type Logger } from './core/logger.js';
+import { createAdminRouter } from './modules/admin-api/admin.router.js';
+import { DoctorService, type DoctorProbe } from './modules/doctor/doctor.service.js';
 import { createMcpGatewayRouter } from './modules/gateway/mcp-gateway.router.js';
 import { ToolRegistryService } from './modules/gateway/tool-registry.service.js';
 import { McpPoolService } from './modules/mcp-pool/mcp-pool.service.js';
 import { createOAuthRouter } from './modules/oauth/oauth.router.js';
 import { OAuthStore } from './modules/oauth/oauth.store.js';
+import { createReviewApiRouter, createReviewPageRouter } from './modules/review/review.router.js';
+import { ReviewService } from './modules/review/review.service.js';
+import { DiscoveryService } from './modules/scanner/discovery.service.js';
 import { SkillsService } from './modules/skills/skills.service.js';
 
 /** Paths the Gateway (public, FRP-mapped) port is ever allowed to serve. */
@@ -64,6 +70,11 @@ export interface AppDependencies {
   skillsService?: SkillsService;
   mcpPool?: McpPoolService;
   toolRegistry?: ToolRegistryService;
+  discoveryService?: DiscoveryService;
+  reviewService?: ReviewService;
+  doctorProbe?: DoctorProbe;
+  skipDoctorNetwork?: boolean;
+  restartProcess?: () => void;
   logger?: Logger;
   env?: HubEnv;
   now?: () => number;
@@ -79,6 +90,7 @@ interface ResolvedDeps {
   oauthStore: OAuthStore;
   auditService: AuditService;
   toolRegistry?: ToolRegistryService;
+  reviewService: ReviewService;
   logger: Logger;
   configStorePath: string;
   now?: () => number;
@@ -95,6 +107,15 @@ function resolveDeps(deps: AppDependencies, role: AppRole): ResolvedDeps {
   const logger = deps.logger ?? rootLogger.child(role);
   const auditService =
     deps.auditService ?? new AuditService({ db, logger: logger.child('audit'), now: deps.now });
+  const reviewService =
+    deps.reviewService ??
+    new ReviewService({
+      db,
+      env,
+      getConfig,
+      logger: logger.child('review'),
+      ...(deps.now ? { now: deps.now } : {}),
+    });
   const toolRegistry =
     role === 'gateway'
       ? (deps.toolRegistry ??
@@ -103,6 +124,7 @@ function resolveDeps(deps: AppDependencies, role: AppRole): ResolvedDeps {
             getConfig,
             env,
             logger: logger.child('tools'),
+            createReviewLink: (request) => reviewService.createReviewLink(request),
           },
           {
             auditService,
@@ -119,6 +141,7 @@ function resolveDeps(deps: AppDependencies, role: AppRole): ResolvedDeps {
     oauthStore,
     auditService,
     toolRegistry,
+    reviewService,
     logger,
     configStorePath: store.configPath,
     now: deps.now,
@@ -219,6 +242,29 @@ export function createGatewayApp(deps: AppDependencies = {}): Express {
     }),
   );
 
+    // Public Diff review — the page is only reachable when publicDiffReview=true
+    // (the routers themselves enforce the 404 gate, config is read live).
+    app.use(
+      '/review',
+      createReviewPageRouter({
+        reviewService: resolved.reviewService,
+        getConfig: resolved.getConfig,
+        env: resolved.env,
+        admin: false,
+        logger: resolved.logger,
+      }),
+    );
+    app.use(
+      '/api/review',
+      createReviewApiRouter({
+        reviewService: resolved.reviewService,
+        getConfig: resolved.getConfig,
+        env: resolved.env,
+        admin: false,
+        logger: resolved.logger,
+      }),
+    );
+
   app.use(
     '/mcp',
     createMcpGatewayRouter({
@@ -236,7 +282,7 @@ export function createGatewayApp(deps: AppDependencies = {}): Express {
 }
 
 /**
- * Loopback-only Admin app (port 3334): `/api/admin/*` and, from Phase 6, the
+ * Loopback-only Admin app (port 3334): `/api/admin/*` plus (from Phase 6) the
  * Vue console. This app is never reachable through FRP.
  */
 export function createAdminApp(deps: AppDependencies = {}): Express {
@@ -248,9 +294,119 @@ export function createAdminApp(deps: AppDependencies = {}): Express {
     res.status(200).json(healthPayload('admin', resolved, Math.round(process.uptime())));
   });
 
-  app.use('/api/admin', (req, res) => {
-    res.status(404).json({ error: 'not_found', message: `no admin route for ${req.method} ${req.path}` });
+  const store = deps.configStore ?? getConfigStore();
+  const skillsService =
+    deps.skillsService ??
+    new SkillsService({ getConfig: resolved.getConfig, logger: resolved.logger.child('skills') });
+  const mcpPool =
+    deps.mcpPool ??
+    new McpPoolService({ getConfig: resolved.getConfig, logger: resolved.logger.child('mcp-pool') });
+  const toolRegistry =
+    deps.toolRegistry ??
+    new ToolRegistryService(
+      {
+        getConfig: resolved.getConfig,
+        env: resolved.env,
+        logger: resolved.logger.child('tools'),
+        createReviewLink: (request) => resolved.reviewService.createReviewLink(request),
+      },
+      { auditService: resolved.auditService, skillsService, mcpPool },
+    );
+  const discoveryService =
+    deps.discoveryService ??
+    new DiscoveryService({
+      getConfig: resolved.getConfig,
+      configStore: store,
+      logger: resolved.logger.child('scanner'),
+    });
+
+  app.use(
+    '/api/admin',
+    createAdminRouter({
+      env: resolved.env,
+      getConfig: resolved.getConfig,
+      configStore: store,
+      db: resolved.db,
+      oauthStore: resolved.oauthStore,
+      auditService: resolved.auditService,
+      toolRegistry,
+      mcpPool,
+      skillsService,
+      discoveryService,
+      reviewService: resolved.reviewService,
+      ...(deps.doctorProbe ? { doctorProbe: deps.doctorProbe } : {}),
+      ...(deps.skipDoctorNetwork !== undefined ? { skipDoctorNetwork: deps.skipDoctorNetwork } : {}),
+      ...(deps.restartProcess ? { restartProcess: deps.restartProcess } : {}),
+      logger: resolved.logger,
+      ...(deps.now ? { now: deps.now } : {}),
+    }),
+  );
+
+  // Local Diff review endpoints (no password re-confirmation on loopback).
+  app.use(
+    '/api/review',
+    createReviewApiRouter({
+      reviewService: resolved.reviewService,
+      getConfig: resolved.getConfig,
+      env: resolved.env,
+      admin: true,
+      logger: resolved.logger,
+    }),
+  );
+  app.use(
+    '/review',
+    createReviewPageRouter({
+      reviewService: resolved.reviewService,
+      getConfig: resolved.getConfig,
+      env: resolved.env,
+      admin: true,
+      logger: resolved.logger,
+    }),
+  );
+
+  // Phase 6 ships the Vue console into `web/dist`. When that build exists the
+  // Admin port serves it (with an SPA fallback); until then the root reports
+  // where the console will live instead of 404ing.
+  const webDistDir = path.resolve(path.dirname(resolved.env.configPath), '..', 'web', 'dist');
+  const hasWebConsole = (() => {
+    try {
+      return fs.statSync(path.join(webDistDir, 'index.html')).isFile();
+    } catch {
+      return false;
+    }
+  })();
+
+  if (hasWebConsole) {
+    app.use(
+      express.static(webDistDir, {
+        index: false,
+        maxAge: 0,
+        setHeaders: (res, filePath) => {
+          // Hashed Vite assets are immutable; index.html must never be cached.
+          res.setHeader(
+            'Cache-Control',
+            filePath.endsWith('index.html') ? 'no-store' : 'public, max-age=31536000, immutable',
+          );
+        },
+      }),
+    );
+    const spaFallback = (_req: Request, res: Response): void => {
+      res.setHeader('Cache-Control', 'no-store');
+      res.sendFile(path.join(webDistDir, 'index.html'));
+    };
+    app.get('/', spaFallback);
+    app.get(/^\/(?!api\/|review\/|health$).*/, spaFallback);
+  } else {
+  app.get('/', (_req, res) => {
+    res.status(200).json({
+      name: 'super-mcp-hub-admin',
+      status: 'ok',
+      api: '/api/admin/overview',
+      console: 'Vue 3 console is served from web/dist in Phase 6',
+      ports: { admin: resolved.env.adminPort, gateway: resolved.env.gatewayPort },
+    });
   });
+  }
 
   app.use(jsonNotFound);
   app.use(errorHandler(resolved.logger));
@@ -324,6 +480,15 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
   const mcpPool =
     options.mcpPool ??
     new McpPoolService({ getConfig, logger: logger.child('mcp-pool') });
+    const reviewService =
+      options.reviewService ??
+      new ReviewService({
+        db,
+        env,
+        getConfig,
+        logger: logger.child('review'),
+        ...(options.now ? { now: options.now } : {}),
+      });
   const toolRegistry =
     options.toolRegistry ??
     new ToolRegistryService(
@@ -331,6 +496,7 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
         getConfig,
         env,
         logger: logger.child('tools'),
+          createReviewLink: (request) => reviewService.createReviewLink(request),
       },
       {
         auditService,
@@ -338,6 +504,9 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
         mcpPool,
       },
     );
+    const discoveryService =
+      options.discoveryService ??
+      new DiscoveryService({ getConfig, configStore, logger: logger.child('scanner') });
 
   const gatewayApp = createGatewayApp({
     env,
@@ -349,6 +518,8 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
     skillsService,
     mcpPool,
     toolRegistry,
+      reviewService,
+      discoveryService,
     logger,
   });
   const adminApp = createAdminApp({
@@ -361,6 +532,13 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
     skillsService,
     mcpPool,
     toolRegistry,
+      reviewService,
+      discoveryService,
+      ...(options.doctorProbe ? { doctorProbe: options.doctorProbe } : {}),
+      ...(options.skipDoctorNetwork !== undefined
+        ? { skipDoctorNetwork: options.skipDoctorNetwork }
+        : {}),
+      ...(options.restartProcess ? { restartProcess: options.restartProcess } : {}),
     logger,
   });
 
