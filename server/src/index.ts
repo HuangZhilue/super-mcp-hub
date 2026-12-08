@@ -7,6 +7,8 @@ import { getEnv, type HubEnv } from './core/env.js';
 import { ConfigStore, getConfigStore, type HubConfig } from './core/config.store.js';
 import { HubDatabase, getDb, type HubDatabase as HubDatabaseType } from './core/db.js';
 import { createLogger, rootLogger, type Logger } from './core/logger.js';
+import { createOAuthRouter } from './modules/oauth/oauth.router.js';
+import { OAuthStore } from './modules/oauth/oauth.store.js';
 
 /** Paths the Gateway (public, FRP-mapped) port is ever allowed to serve. */
 export const GATEWAY_ALLOWED_PREFIXES = [
@@ -52,8 +54,10 @@ export interface AppDependencies {
   config?: HubConfig;
   configStore?: ConfigStore;
   db?: HubDatabaseType;
+  oauthStore?: OAuthStore;
   logger?: Logger;
   env?: HubEnv;
+  now?: () => number;
 }
 
 export type AppRole = 'gateway' | 'admin';
@@ -62,8 +66,10 @@ interface ResolvedDeps {
   env: HubEnv;
   config: HubConfig;
   db: HubDatabaseType;
+  oauthStore: OAuthStore;
   logger: Logger;
   configStorePath: string;
+  now?: () => number;
 }
 
 function resolveDeps(deps: AppDependencies, role: AppRole): ResolvedDeps {
@@ -71,8 +77,9 @@ function resolveDeps(deps: AppDependencies, role: AppRole): ResolvedDeps {
   const store = deps.configStore ?? getConfigStore();
   const config = deps.config ?? store.cachedConfig ?? store.loadSync();
   const db = deps.db ?? getDb();
+  const oauthStore = deps.oauthStore ?? new OAuthStore({ db, env, now: deps.now });
   const logger = deps.logger ?? rootLogger.child(role);
-  return { env, config, db, logger, configStorePath: store.configPath };
+  return { env, config, db, oauthStore, logger, configStorePath: store.configPath, now: deps.now };
 }
 
 function applyCommonMiddleware(app: Express): void {
@@ -115,7 +122,8 @@ function healthPayload(role: AppRole, deps: ResolvedDeps, uptimeSec: number): Re
 
 /**
  * Public Gateway app (port 3333, bound to 127.0.0.1 for FRP).
- * Phase 0 only serves `/health`; OAuth and `/mcp` arrive in later phases.
+ * Serves `/health`, OAuth 2.1 + DCR (`/.well-known/*`, `/oauth/*`), and in
+ * later phases `/mcp` and opt-in `/review/:token`.
  */
 export function createGatewayApp(deps: AppDependencies = {}): Express {
   const resolved = resolveDeps(deps, 'gateway');
@@ -135,6 +143,15 @@ export function createGatewayApp(deps: AppDependencies = {}): Express {
   app.get('/health', (_req, res) => {
     res.status(200).json(healthPayload('gateway', resolved, Math.round(process.uptime())));
   });
+
+  app.use(
+    createOAuthRouter({
+      store: resolved.oauthStore,
+      env: resolved.env,
+      logger: resolved.logger,
+      now: resolved.now,
+    }),
+  );
 
   app.use(jsonNotFound);
   app.use(errorHandler(resolved.logger));
@@ -216,10 +233,11 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
   await configStore.ensureInitialized();
   const config = options.config ?? (await configStore.load());
   const db = options.db ?? new HubDatabase({ dbPath: env.dbPath });
+  const oauthStore = options.oauthStore ?? new OAuthStore({ db, env });
   const logger = (options.logger ?? rootLogger).child('bootstrap');
 
-  const gatewayApp = createGatewayApp({ env, config, configStore, db, logger });
-  const adminApp = createAdminApp({ env, config, configStore, db, logger });
+  const gatewayApp = createGatewayApp({ env, config, configStore, db, oauthStore, logger });
+  const adminApp = createAdminApp({ env, config, configStore, db, oauthStore, logger });
 
   const gatewayHost = options.gatewayHost ?? '127.0.0.1';
   const adminHost = options.adminHost ?? '127.0.0.1';
