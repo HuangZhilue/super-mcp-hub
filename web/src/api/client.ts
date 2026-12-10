@@ -140,6 +140,7 @@ export interface HubConfigPayload {
   profiles: Record<string, ProfileConfig>;
   externalMcps: Record<string, ExternalMcpConfig>;
   skills: Record<string, { path: string; enabled?: boolean; description?: string }>;
+    frpc?: FrpcConfigPayload;
 }
 
 export interface OverviewResponse {
@@ -342,6 +343,231 @@ export interface ProbeResult {
   error?: string;
 }
 
+/* --- Built-in FRPC -------------------------------------------------------- */
+
+export interface FrpcProxy {
+  name: string;
+  type: 'tcp' | 'udp' | 'http' | 'https' | 'stcp' | 'sudp';
+  localIP: string;
+  localPort: number;
+  remotePort?: number;
+  customDomains: string[];
+  subdomain?: string;
+  secretKey?: string;
+  enabled?: boolean;
+  locations?: string[];
+  hostHeaderRewrite?: string;
+  httpUser?: string;
+  httpPasswordEnv?: string;
+  requestHeaders?: Record<string, string>;
+  responseHeaders?: Record<string, string>;
+  bandwidthLimit?: string;
+  bandwidthLimitMode?: 'client' | 'server';
+  useEncryption?: boolean;
+  useCompression?: boolean;
+  proxyProtocolVersion?: '' | 'v1' | 'v2';
+}
+
+export interface FrpcLogLine {
+  ts: number;
+  stream: 'stdout' | 'stderr' | 'hub';
+  text: string;
+}
+
+export interface FrpcStatus {
+  enabled: boolean;
+  state: 'disabled' | 'stopped' | 'starting' | 'running' | 'error';
+  /** Login verdict derived from frpc's own logs — a live pid does not imply a tunnel. */
+    tunnel: 'unknown' | 'connected' | 'partial' | 'retrying' | 'conflict';
+  proxiesOnline: number;
+  pid: number | null;
+  startedAt: number | null;
+  uptimeMs: number | null;
+  restarts: number;
+  lastExitCode: number | null;
+  lastError: string | null;
+  nextRestartAt: number | null;
+  binaryPath: string;
+    binarySource: 'bundled' | 'config' | 'env' | 'path' | 'missing';
+    /** `<platform>-<arch>` of the bundled build serving this host, e.g. `win32-x64`. */
+    bundledTarget: string;
+    /** False when the current platform/arch has no vendored binary yet. */
+    bundledAvailable: boolean;
+  binaryVersion: string | null;
+  serverAddr: string;
+  serverPort: number;
+    /** `user` prefix sent to frps. */
+    user: string;
+    dnsServer: string;
+    udpPacketSize: number;
+  configPath: string;
+    auth: FrpcAuthPayload;
+    transport: FrpcTransportPayload;
+    tls: FrpcTlsPayload;
+    log: FrpcLogPayload;
+    /** Mirrors `transport.protocol` (kept for older callers). */
+    transportProtocol?: 'tcp' | 'quic' | 'kcp' | 'websocket';
+    /** Mirrors `tls.enable`. */
+  tlsEnable: boolean;
+  strictConfig: boolean;
+  autoRestart: boolean;
+  tokenConfigured: boolean;
+    /** Whether `.env` provides the OIDC client secret. */
+    authOidcSecretConfigured: boolean;
+    /** Active auth method, so the console shows the right section. */
+    authMethod: 'token' | 'oidc';
+    /** Resolved `transport.proxyURL` (may be empty). */
+    proxyURL: string;
+    /** proxy name → `.env` variable name holding its http basic-auth password. */
+    proxyHttpPasswordEnvs: Record<string, string>;
+  proxies: FrpcProxy[];
+  problems: string[];
+  warnings: string[];
+  external: { detected: boolean; processes: Array<{ pid: number; name: string }>; note: string | null };
+}
+
+export interface FrpcConfigPayload {
+  enabled: boolean;
+  binaryPath: string;
+  serverAddr: string;
+  serverPort: number;
+  user: string;
+  dnsServer: string;
+  udpPacketSize: number;
+  configPath: string;
+  autoRestart: boolean;
+  strictConfig: boolean;
+  auth: FrpcAuthPayload;
+  transport: FrpcTransportPayload;
+  tls: FrpcTlsPayload;
+  log: FrpcLogPayload;
+  proxies: FrpcProxyInput[];
+}
+
+export interface FrpcAuthPayload {
+  method: 'token' | 'oidc';
+  /** Name of the `.env` variable holding the token (never the value). */
+  tokenEnv: string;
+  /** Read-only, from `GET /api/admin/frpc`. */
+  tokenConfigured?: boolean;
+  additionalScopes: Array<'HeartBeats' | 'NewWorkConns'>;
+  oidc: {
+    clientID: string;
+    clientSecretEnv: string;
+    clientSecretConfigured?: boolean;
+    audience: string;
+    tokenEndpointURL: string;
+  };
+}
+
+export interface FrpcTransportPayload {
+  protocol: 'tcp' | 'quic' | 'kcp' | 'websocket';
+  proxyURL: string;
+  tcpMux: boolean;
+  heartbeatInterval: number;
+  heartbeatTimeout: number;
+  poolCount: number;
+  dialServerTimeout: number;
+}
+
+export interface FrpcTlsPayload {
+  enable: boolean;
+  serverName: string;
+  certFile: string;
+  keyFile: string;
+  trustedCaFile: string;
+  disableCustomTLSFirstByte: boolean;
+}
+
+export interface FrpcLogPayload {
+  to: string;
+  level: 'trace' | 'debug' | 'info' | 'warn' | 'error';
+  maxDays: number;
+  disablePrintColor: boolean;
+}
+
+/** Wire shape accepted by `PUT /api/admin/frpc/proxies` (`null` clears a field). */
+export interface FrpcProxyInput {
+  name: string;
+  type?: FrpcProxy['type'];
+  localIP?: string;
+  localPort?: number | null;
+  remotePort?: number | null;
+  customDomains?: string[];
+  subdomain?: string | null;
+  secretKey?: string | null;
+  enabled?: boolean;
+  // http / https
+  locations?: string[];
+  hostHeaderRewrite?: string;
+  httpUser?: string;
+  /** `.env` variable name; the password itself never reaches the browser. */
+  httpPasswordEnv?: string;
+  requestHeaders?: Record<string, string>;
+  responseHeaders?: Record<string, string>;
+  // per-proxy transport
+  bandwidthLimit?: string;
+  bandwidthLimitMode?: 'client' | 'server' | null;
+  useEncryption?: boolean;
+  useCompression?: boolean;
+  proxyProtocolVersion?: '' | 'v1' | 'v2';
+}
+
+export interface FrpcSnapshot {
+  status: FrpcStatus;
+  logs: FrpcLogLine[];
+  /** Self-check of the bundled binaries; null when the vendor service is off. */
+  bundled: FrpcBundledSummary | null;
+  env?: { gatewayPort: number; adminPort: number; publicUrl: string };
+}
+
+/** Response of `PUT /api/admin/frpc` — no bundled self-check included. */
+export interface FrpcSettingsUpdate {
+  applied: { ok: boolean; message: string };
+  status: FrpcStatus;
+  logs: FrpcLogLine[];
+  config: FrpcConfigPayload;
+}
+
+export interface FrpcBundledTarget {
+  platform: string;
+  arch: string;
+  target: string;
+  isCurrent: boolean;
+  installed: boolean;
+  binaryPath: string;
+  sizeBytes: number | null;
+  version: string | null;
+}
+
+export interface FrpcBundledSummary {
+  current: { platform: string; arch: string; target: string; installed: boolean };
+  version: string;
+  vendorRoot: string;
+  /** In-project download staging directory (whitelist this for your AV). */
+  downloadDir: string;
+  targets: FrpcBundledTarget[];
+}
+
+export interface FrpcBundledDownloadResult {
+  ok: boolean;
+  target: string;
+  message: string;
+  version: string | null;
+  binaryPath: string | null;
+  /** True when the failure looks like an antivirus interception. */
+  antivirusSuspect: boolean;
+  bundled?: FrpcBundledSummary;
+  status?: FrpcStatus | null;
+  applied?: { ok: boolean; message: string };
+}
+
+export interface FrpcActionResult {
+  ok: boolean;
+  message: string;
+  status: FrpcStatus;
+}
+
 /* -------------------------------------------------------------------------- */
 /* API surface                                                                */
 /* -------------------------------------------------------------------------- */
@@ -477,6 +703,51 @@ export const api = {
       method: 'POST',
       body: json({ clearDcrClients }),
     }),
+
+    /* --- Built-in FRPC ------------------------------------------------------- */
+
+    frpc: () => request<FrpcSnapshot>('/api/admin/frpc'),
+
+    updateFrpc: (patch: Partial<Omit<FrpcConfigPayload, 'proxies'>>) =>
+      request<FrpcSettingsUpdate>('/api/admin/frpc', { method: 'PUT', body: json(patch) }),
+
+    updateFrpcProxies: (proxies: FrpcConfigPayload['proxies']) =>
+      request<{ applied: { ok: boolean; message: string }; status: FrpcStatus; proxies: FrpcConfigPayload['proxies'] }>(
+        '/api/admin/frpc/proxies',
+        { method: 'PUT', body: json({ proxies }) },
+      ),
+
+    startFrpc: () => request<FrpcActionResult>('/api/admin/frpc/start', { method: 'POST', body: '{}' }),
+    stopFrpc: () => request<FrpcActionResult>('/api/admin/frpc/stop', { method: 'POST', body: '{}' }),
+    restartFrpc: () => request<FrpcActionResult>('/api/admin/frpc/restart', { method: 'POST', body: '{}' }),
+
+    verifyFrpc: () =>
+      request<{ ok: boolean; output: string; checkedAt: number; status: FrpcStatus }>(
+        '/api/admin/frpc/verify',
+        { method: 'POST', body: '{}' },
+      ),
+
+    frpcLogs: (limit = 200) =>
+      request<{ logs: FrpcLogLine[] }>(`/api/admin/frpc/logs?limit=${limit}`),
+
+    clearFrpcLogs: () =>
+      request<{ cleared: boolean; logs: FrpcLogLine[] }>('/api/admin/frpc/logs', { method: 'DELETE' }),
+
+    /* --- Bundled frpc binaries ---------------------------------------------- */
+
+    frpcBundled: () => request<{ bundled: FrpcBundledSummary }>('/api/admin/frpc/bundled'),
+
+    downloadFrpcBundled: (platform: string, arch: string) =>
+      request<FrpcBundledDownloadResult>('/api/admin/frpc/bundled/download', {
+        method: 'POST',
+        body: json({ platform, arch }),
+      }),
+
+    removeFrpcBundled: (platform: string, arch: string) =>
+      request<{ ok: boolean; message: string }>(
+        `/api/admin/frpc/bundled/${encodeURIComponent(platform)}/${encodeURIComponent(arch)}`,
+        { method: 'DELETE' },
+      ),
 
   /* --- Diff review (loopback: no password re-confirmation) ---------------- */
 

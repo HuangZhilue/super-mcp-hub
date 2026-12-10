@@ -63,7 +63,11 @@ super-mcp-hub/
 │       │   │   ├── review.service.ts  # Diff 快照 + 32 字节短时效 Token + Commit/Rollback
 │       │   │   └── review.router.ts   # 受控审阅接口
 │       │   ├── doctor/
-│       │   │   └── doctor.service.ts  # 系统/端口隔离/公网 HTTPS/OAuth/工具/MCP 一键体检
+│       │   │   └── doctor.service.ts  # 系统/端口隔离/公网 HTTPS/OAuth/工具/MCP/FRPC 一键体检
+│       │   ├── frpc/
+│       │   │   ├── frpc.config.ts     # 配置解析(env 合并) + 按 platform/arch 选内置 frpc + frpc.toml 生成 + Admin 端口硬拦截
+│       │   │   ├── frpc.supervisor.ts # 内置 frpc 进程托管(随主程序启停/自动重启/进程树强杀/日志推导隧道状态)
+│       │   │   └── frpc.vendor.ts     # 内置二进制自检、按需下载安装、frpc -v 冒烟测试与杀毒拦截识别
 │       │   └── admin-api/
 │       │       └── admin.router.ts    # 仅挂 3334：全量管理 API + SSE 实时日志流 + Windows 文件夹选择
 │       └── __tests__/
@@ -78,6 +82,7 @@ super-mcp-hub/
         │   ├── ToolsMatrixView.vue    # 内置/外部 MCP(单 Tool 粒度)/Skills 开关矩阵 + annotations 覆写
         │   ├── ProfilesView.vue       # 场景 Profile 管理 + Flat/Meta 切换 + CodingMode(直改/接力)切换
         │   ├── SecurityView.vue       # 白名单目录（Windows 原生文件夹选择）、保护分支、命令黑名单、公网 Diff 审阅开关
+        │   ├── FrpcView.vue           # 内置 FRPC 开关/连接设置/代理映射/日志与隧道状态
         │   ├── AuditLogsView.vue      # SSE 实时审计日志流与页面级筛选清理（不删除数据库）
         │   └── DiffReviewView.vue     # diff2html 左右分栏 Diff + 一键 Commit/Rollback
         └── App.vue
@@ -175,7 +180,21 @@ super-mcp-hub/
 
 ### 3.7 Diff 审阅服务与 `doctor` 体检 (`modules/review/`, `modules/doctor/`)
 - **Diff 审阅**：`fs_edit`（开启参数时）和 `git_diff` 生成 32 字节随机 Token 存入 `diff_reviews`（默认 30 分钟过期）。本地 `http://127.0.0.1:3334/#/review/<token>` 随时可用；仅当 `publicDiffReview: true` 时在 Gateway 3333 放行审阅页；若允许公网页点 Commit/Rollback，必须同时满足 `allowReviewActions: true` 且校验 `HUB_MASTER_PASSWORD`。
-- **`doctor` 体检**：检查项包括 Node 版本与 SQLite、双端口监听与 3333 隔离性（请求 `/api/admin/overview` 必须 404）、`git`/`rg` 就绪情况、工作区目录有效性、公网 `${HUB_PUBLIC_URL}` 的双路径 PRM / RFC 8414 / `HEAD /mcp` 401 响应、以及已启用外部 MCP 的探活状态。输出结构化绿/黄/红检查报告，支持 CLI (`npm run doctor`) 与 Vue 仪表盘一键调用。
+- **`doctor` 体检**：检查项包括 Node 版本与 SQLite、双端口监听与 3333 隔离性（请求 `/api/admin/overview` 必须 404）、`git`/`rg` 就绪情况、工作区目录有效性、公网 `${HUB_PUBLIC_URL}` 的双路径 PRM / RFC 8414 / `HEAD /mcp` 401 响应、已启用外部 MCP 的探活状态，以及内置 FRPC 的可执行文件与隧道状态。输出结构化绿/黄/红检查报告，支持 CLI (`npm run doctor`) 与 Vue 仪表盘一键调用。
+
+### 3.8 内置 FRPC 进程托管 (`modules/frpc/`)
+- **开关来源**：`hub.config.json` 的 `frpc.enabled`（控制台「内置 FRPC」页一键切换），启动时由 `startHub()` 调用 `FrpcSupervisor.applyConfig()`，因此**启用后随主程序启动、随主程序退出**。配置写入后同样立即 apply，无需重启 Hub。
+- **凭据隔离**：`FRPC_TOKEN` / `FRPC_TLS_ENABLE` / `FRPC_BIN` / `FRPC_SERVER_ADDR` / `FRPC_SERVER_PORT` 只来自 `.env`；`frpc.token` 不存在于 `hub.config.json` 的任何字段，状态接口只返回 `tokenConfigured: boolean`。
+- **配置生成**：`frpc.config.ts` 合并「`hub.config.json` > `.env` > 默认值」，生成 `data/frpc/frpc.toml`（`log.to = "console"` 便于抓日志、`loginFailExit = false` 让 VPS 暂不可达时持续重试），原子写入后先跑 `frpc verify` 再拉起子进程。
+- **双端口红线硬拦截**：任何 `localPort = ADMIN_PORT` 的代理在 `resolveFrpcSettings` 与 `PUT /api/admin/frpc/proxies` 两处都被拒绝，用户配置无法绕过。
+- **进程生命周期**：`win32` 下统一走 `taskkill /pid <pid> /T /F`（`killProcessTree`）清理整棵进程树，并注册到 `createProcessReaper()` 的 exit hook，Hub 崩溃也不会留僵尸 frpc；异常退出按指数退避（1s→30s）自动重启，运行满 60s 后重置计数。
+- **隧道状态取自日志**：存活进程不代表隧道可用，因此从 frpc 自身日志推导 `connected` / `partial` / `retrying` / `conflict`（`port already used`），控制台与 `doctor` 均以此判定，避免「进程绿但隧道断」。同机存在独立部署的 frpc（如 frpmgr，以库形式内嵌因此进程名探测不可见）时，会明确报出端口冲突。
+- **管理接口**（仅 Admin 3334）：`GET/PUT /api/admin/frpc`、`PUT /api/admin/frpc/proxies`、`POST /api/admin/frpc/{start,stop,restart,verify}`、`GET|DELETE /api/admin/frpc/logs`（400 行环形缓冲）。
+- **内置二进制自检与下载**（`frpc.vendor.ts`）：`GET /api/admin/frpc/bundled` 返回当前 `platform-arch` 目标是否就绪及全部 6 个目标的安装状态；`POST /api/admin/frpc/bundled/download` 把 frpc 直接写入 `server/vendor/frpc/<target>/`（并发同一目标时共享一次下载），`DELETE /api/admin/frpc/bundled/:platform/:arch` 可重装。下载暂存目录为 `<DATA_DIR>/frpc-download/`（**不使用系统临时目录**，避免被杀毒软件静默清理），安装后强制执行 `frpc -v` 冒烟测试 —— 被截断的文件仍保留正确魔数但无法执行，仅校验签名不足以发现，失败即删除并返回 `antivirusSuspect` 供前端提示加白名单。
+- **完整连接配置**：除开关外还支持 `auth`（token / OIDC）、`transport`（protocol / proxyURL / tcpMux / 心跳 / poolCount / dialServerTimeout）、`tls`（enable / serverName / mTLS 证书路径 / trustedCaFile / disableCustomTLSFirstByte）、`log`（to / level / maxDays / disablePrintColor）、服务端根级 `user` / `dnsServer` / `udpPacketSize`，以及每条代理的 `bandwidthLimit(Mode)` / `useEncryption` / `useCompression` / `proxyProtocolVersion` 与 http(s) 的 `locations` / `hostHeaderRewrite` / `httpUser` / `requestHeaders` / `responseHeaders`。
+- **凭据只存变量名**：`auth.tokenEnv`、`auth.oidc.clientSecretEnv`、代理的 `httpPasswordEnv` 都只是 `.env` 变量名；渲染 `frpc.toml` 时才从 `process.env` 解析真实值，`hub.config.json` 与状态接口永远不会出现明文。
+- **旧配置兼容**：首版 FRPC 使用过扁平的 `frpc.transportProtocol`，schema 仍接受该字段并折叠进 `transport.protocol`（显式 `transport.protocol` 优先），下次保存时自动移除 —— 避免老配置文件在升级后启动即崩。
+- **字段名逐个实测**：所有生成的 TOML 键都用内置 `frpc 0.61.1` 以 `--strict-config=true` 做过校验（测试覆盖 6 种配置组合），未知字段不可能混入。
 
 ---
 
@@ -216,7 +235,64 @@ super-mcp-hub/
     }
   },
   "externalMcps": {},
-  "skills": {}
+    "skills": {},
+    "frpc": {
+      "enabled": false,
+      "binaryPath": "",
+      "serverAddr": "",
+      "serverPort": 0,
+      "user": "",
+      "dnsServer": "",
+      "udpPacketSize": 0,
+      "configPath": "",
+      "autoRestart": true,
+      "strictConfig": false,
+      "auth": {
+        "method": "token",
+        "tokenEnv": "FRPC_TOKEN",
+        "oidc": {
+          "clientID": "",
+          "clientSecretEnv": "FRPC_OIDC_CLIENT_SECRET",
+          "audience": "",
+          "tokenEndpointURL": ""
+        },
+        "additionalScopes": []
+      },
+      "transport": {
+        "protocol": "tcp",
+        "proxyURL": "socks5://127.0.0.1:10808",
+        "tcpMux": true,
+        "heartbeatInterval": 0,
+        "heartbeatTimeout": 0,
+        "poolCount": 0,
+        "dialServerTimeout": 0
+      },
+      "tls": {
+        "enable": true,
+        "serverName": "",
+        "certFile": "",
+        "keyFile": "",
+        "trustedCaFile": "",
+        "disableCustomTLSFirstByte": false
+      },
+      "log": { "to": "console", "level": "info", "maxDays": 3, "disablePrintColor": false },
+      "proxies": [
+        {
+          "name": "super-mcp-hub",
+          "type": "tcp",
+          "localIP": "127.0.0.1",
+          "remotePort": 13333,
+          "customDomains": [],
+          "enabled": true
+        }
+      ]
+    }
 }
 ```
 > 注：`profiles[name].codingMode` 为可选覆盖字段（`"direct" | "handoff"`），不填时继承顶层 `codingMode`（默认 `"direct"`）。
+  >
+  > 注：`frpc` 整块可省略——缺失时按默认值补全（`enabled: false` + 一条 `super-mcp-hub` 代理），旧配置文件无需迁移。`frpc.proxies[].localPort` 省略即绑定当前 `GATEWAY_PORT`，因此改端口不会留下过期副本；`auth.token` 永不在此出现，只来自 `.env` 的 `FRPC_TOKEN`。
+>
+> 注：`frpc.proxies[].enabled: false` 会让该条代理保留在配置里但不写入 `frpc.toml`；任何 `localPort` 等于 `ADMIN_PORT` 的条目在保存与启动两处都会被拒绝。
+  >
+  > 注：首版的扁平字段 `frpc.transportProtocol` 仍被接受（折叠进 `transport.protocol`，显式值优先），下次保存时自动移除。

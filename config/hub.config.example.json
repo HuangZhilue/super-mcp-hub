@@ -48,5 +48,61 @@
     }
   },
   "externalMcps": {},
-  "skills": {}
+    "skills": {},
+    "frpc": {
+      "enabled": false,
+      "binaryPath": "",
+      "serverAddr": "",
+      "serverPort": 0,
+      "user": "",
+      "dnsServer": "",
+      "udpPacketSize": 0,
+      "configPath": "",
+      "autoRestart": true,
+      "strictConfig": false,
+      "auth": {
+        "method": "token",
+        "tokenEnv": "FRPC_TOKEN",
+        "oidc": {
+          "clientID": "",
+          "clientSecretEnv": "FRPC_OIDC_CLIENT_SECRET",
+          "audience": "",
+          "tokenEndpointURL": ""
+        },
+        "additionalScopes": []
+      },
+      "transport": {
+        "protocol": "tcp",
+        "proxyURL": "socks5://127.0.0.1:10808",
+        "tcpMux": true,
+        "heartbeatInterval": 0,
+        "heartbeatTimeout": 0,
+        "poolCount": 0,
+        "dialServerTimeout": 0
+      },
+      "tls": {
+        "enable": true,
+        "serverName": "",
+        "certFile": "",
+        "keyFile": "",
+        "trustedCaFile": "",
+        "disableCustomTLSFirstByte": false
+      },
+      "log": {
+        "to": "console",
+        "level": "info",
+        "maxDays": 3,
+        "disablePrintColor": false
+      },
+      "proxies": [
+        {
+          "name": "super-mcp-hub",
+          "type": "tcp",
+          "localIP": "127.0.0.1",
+          "remotePort": 13333,
+          "customDomains": [],
+          "enabled": true
+        }
+      ]
+    }
 }

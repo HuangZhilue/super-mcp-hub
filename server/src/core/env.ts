@@ -27,6 +27,17 @@ export interface HubEnv {
   configPath: string;
   dbPath: string;
   logLevel: HubLogLevel;
+    /**
+     * FRP client (`frpc`) settings. The built-in FRPC is opt-in through
+     * `hub.config.json`; the connection secret only ever lives here in `.env` so
+     * it can never be written to the config file or returned to the browser.
+     */
+    frpcBinary?: string;
+    frpcServerAddr?: string;
+    frpcServerPort?: number;
+    frpcToken?: string;
+    frpcOidcClientSecret?: string;
+    frpcTlsEnable: boolean;
 }
 
 export class EnvValidationError extends Error {
@@ -65,6 +76,23 @@ function port(fallback: number) {
   }, z.number().int().min(1).max(65535).default(fallback));
 }
 
+const TRUE_VALUES = new Set(['1', 'true', 'yes', 'on', 'y', 't']);
+
+function boolWithDefault(fallback: boolean) {
+  return z.preprocess((value) => {
+    const cleaned = emptyToUndefined(value);
+    if (cleaned === undefined) return undefined;
+    if (typeof cleaned === 'boolean') return cleaned;
+    if (typeof cleaned === 'number') return cleaned !== 0;
+    if (typeof cleaned === 'string') {
+      const normalized = cleaned.toLowerCase();
+      if (TRUE_VALUES.has(normalized)) return true;
+      if (['0', 'false', 'no', 'off', 'n', 'f'].includes(normalized)) return false;
+    }
+    return cleaned;
+  }, z.boolean().default(fallback));
+}
+
 const rawEnvSchema = z
   .object({
     NODE_ENV: z.preprocess(emptyToUndefined, z.enum(['development', 'test', 'production']).default('development')),
@@ -78,6 +106,12 @@ const rawEnvSchema = z
     DATA_DIR: stringWithDefault('./data'),
     CONFIG_PATH: stringWithDefault('./config/hub.config.json'),
     LOG_LEVEL: z.preprocess(emptyToUndefined, z.enum(['debug', 'info', 'warn', 'error']).default('info')),
+        FRPC_BIN: optionalString(),
+        FRPC_SERVER_ADDR: optionalString(),
+        FRPC_SERVER_PORT: port(7000),
+        FRPC_TOKEN: optionalString(),
+        FRPC_OIDC_CLIENT_SECRET: optionalString(),
+        FRPC_TLS_ENABLE: boolWithDefault(true),
   })
   .superRefine((raw, ctx) => {
     if (raw.GATEWAY_PORT === raw.ADMIN_PORT) {
@@ -154,6 +188,12 @@ export function parseEnv(source: NodeJS.ProcessEnv = process.env): HubEnv {
     configPath: resolveFromRepo(raw.CONFIG_PATH),
     dbPath: path.join(dataDir, 'hub.sqlite'),
     logLevel: raw.LOG_LEVEL,
+        frpcBinary: raw.FRPC_BIN ? resolveFromRepo(raw.FRPC_BIN) : undefined,
+        frpcServerAddr: raw.FRPC_SERVER_ADDR,
+        frpcServerPort: raw.FRPC_SERVER_PORT,
+        frpcToken: raw.FRPC_TOKEN,
+        frpcOidcClientSecret: raw.FRPC_OIDC_CLIENT_SECRET,
+        frpcTlsEnable: raw.FRPC_TLS_ENABLE,
   };
 }
 

@@ -17,6 +17,8 @@
     "build": "npm run build --workspaces --if-present",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "npm run test --workspaces --if-present",
-    "doctor": "npm run doctor --workspace server"
+      "doctor": "npm run doctor --workspace server",
+      "frpc:fetch": "node scripts/fetch-frpc.mjs --if-missing",
+      "frpc:fetch:all": "node scripts/fetch-frpc.mjs --all"
   }
 }

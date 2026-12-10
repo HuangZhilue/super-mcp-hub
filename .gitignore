@@ -11,6 +11,11 @@ dist-ssr/
 data/*
 !data/.gitkeep
 
+# Vendored frpc binaries (~13 MB each) are downloaded by `npm run frpc:fetch`
+# (or the postinstall hook) instead of being committed to Git.
+server/vendor/frpc/**/*
+!server/vendor/frpc/.gitkeep
+
 # Secrets & live config
 .env
 .env.local

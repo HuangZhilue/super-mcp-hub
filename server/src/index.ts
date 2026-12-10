@@ -11,6 +11,8 @@ import { HubDatabase, getDb, type HubDatabase as HubDatabaseType } from './core/
 import { createLogger, redactText, rootLogger, type Logger } from './core/logger.js';
 import { createAdminRouter } from './modules/admin-api/admin.router.js';
 import { DoctorService, type DoctorProbe } from './modules/doctor/doctor.service.js';
+import { FrpcSupervisor } from './modules/frpc/frpc.supervisor.js';
+import { FrpcVendorService } from './modules/frpc/frpc.vendor.js';
 import { createMcpGatewayRouter } from './modules/gateway/mcp-gateway.router.js';
 import { ToolRegistryService } from './modules/gateway/tool-registry.service.js';
 import { McpPoolService } from './modules/mcp-pool/mcp-pool.service.js';
@@ -73,6 +75,13 @@ export interface AppDependencies {
   toolRegistry?: ToolRegistryService;
   discoveryService?: DiscoveryService;
   reviewService?: ReviewService;
+    /**
+     * Built-in FRPC supervisor. Owned by `startHub`; the admin API only commands
+     * it, so a test can inject a fake and assert on the commands it receives.
+     */
+    frpcSupervisor?: FrpcSupervisor;
+      /** Manages bundled frpc binaries (self-check + on-demand download). */
+      frpcVendor?: FrpcVendorService;
   doctorProbe?: DoctorProbe;
   skipDoctorNetwork?: boolean;
   /** Console status-lamp probe override (tests inject deterministic values). */
@@ -343,6 +352,8 @@ export function createAdminApp(deps: AppDependencies = {}): Express {
       discoveryService,
       reviewService: resolved.reviewService,
       ...(deps.doctorProbe ? { doctorProbe: deps.doctorProbe } : {}),
+            ...(deps.frpcSupervisor ? { frpcSupervisor: deps.frpcSupervisor } : {}),
+      ...(deps.frpcVendor ? { frpcVendor: deps.frpcVendor } : {}),
       ...(deps.skipDoctorNetwork !== undefined ? { skipDoctorNetwork: deps.skipDoctorNetwork } : {}),
       ...(deps.statusProbe ? { statusProbe: deps.statusProbe } : {}),
       ...(deps.pickWorkspaceDirectory ? { pickWorkspaceDirectory: deps.pickWorkspaceDirectory } : {}),
@@ -446,6 +457,10 @@ export interface HubInstance {
   adminServer: Server;
   gatewayUrl: string;
   adminUrl: string;
+  /** Built-in FRPC supervisor (undefined when the caller injected nothing). */
+  frpc?: FrpcSupervisor;
+    /** Bundled frpc binary manager. */
+    frpcVendor?: FrpcVendorService;
   stop(): Promise<void>;
 }
 
@@ -531,6 +546,14 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
       options.discoveryService ??
       new DiscoveryService({ getConfig, configStore, logger: logger.child('scanner') });
 
+      // The FRPC supervisor lives for the whole Hub lifetime: the Admin API commands
+      // it and `stop()` tears it down, so the switch really does follow the Hub.
+      const frpcSupervisor =
+        options.frpcSupervisor ??
+        new FrpcSupervisor({ env, getConfig, logger: logger.child('frpc') });
+      const frpcVendor =
+        options.frpcVendor ?? new FrpcVendorService({ env, logger: logger.child('frpc-vendor') });
+
   const gatewayApp = createGatewayApp({
     env,
     ...(options.config !== undefined ? { config: options.config } : {}),
@@ -557,6 +580,8 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
     toolRegistry,
       reviewService,
       discoveryService,
+          frpcSupervisor,
+          frpcVendor,
       ...(options.doctorProbe ? { doctorProbe: options.doctorProbe } : {}),
       ...(options.skipDoctorNetwork !== undefined
         ? { skipDoctorNetwork: options.skipDoctorNetwork }
@@ -592,11 +617,28 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
   });
   logger.info('admin listening (loopback only)', { url: `http://${adminHost}:${env.adminPort}` });
 
-  let stopped = false;
+  // Autostart happens only after both ports are up: frpc maps the Gateway port,
+    // so starting it earlier would advertise a dead endpoint.
+    const frpcStart = await frpcSupervisor.applyConfig();
+    if (env.nodeEnv !== 'test') {
+      if (frpcStart.ok) {
+        const status = await frpcSupervisor.status();
+        logger.info('built-in frpc ready', {
+          enabled: status.enabled,
+          state: status.state,
+          proxies: status.proxies.length,
+        });
+      } else {
+        logger.warn('built-in frpc not started', { message: frpcStart.message });
+      }
+    }
+
+    let stopped = false;
   const stop = async (): Promise<void> => {
     if (stopped) return;
     stopped = true;
     logger.info('shutting down');
+      await frpcSupervisor.dispose();
     await Promise.all([closeServer(gatewayServer), closeServer(adminServer)]);
     await toolRegistry.dispose();
     db.close();
@@ -608,6 +650,8 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
     adminServer,
     gatewayUrl: `http://${gatewayHost}:${env.gatewayPort}`,
     adminUrl: `http://${adminHost}:${env.adminPort}`,
+      frpc: frpcSupervisor,
+      frpcVendor,
     stop,
   };
 }

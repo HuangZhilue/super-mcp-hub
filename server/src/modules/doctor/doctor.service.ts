@@ -16,6 +16,8 @@ import { resolveCodingMode } from '../../core/config.store.js';
 import type { HubDatabase } from '../../core/db.js';
 import type { HubEnv } from '../../core/env.js';
 import { redactText, rootLogger, type Logger } from '../../core/logger.js';
+import { findFrpcBinary, resolveFrpcSettings } from '../frpc/frpc.config.js';
+import type { FrpcSupervisor } from '../frpc/frpc.supervisor.js';
 import type { McpPoolService } from '../mcp-pool/mcp-pool.service.js';
 
 export type DoctorStatus = 'pass' | 'warn' | 'fail';
@@ -58,6 +60,8 @@ export interface DoctorProbe {
   gatewayIsolation?(baseUrl: string): Promise<{ status: number; ok: boolean; detail: string }>;
   /** True when the local SQLite file is writable. */
   sqliteWritable?(): { ok: boolean; detail: string };
+    /** Overrides `frpc` discovery for the built-in FRP check (tests). */
+    findBinary?: typeof findFrpcBinary;
 }
 
 export interface DoctorServiceOptions {
@@ -65,6 +69,8 @@ export interface DoctorServiceOptions {
   getConfig: () => HubConfig;
   db?: HubDatabase;
   mcpPool?: McpPoolService;
+    /** Built-in FRPC supervisor, when the caller has one. */
+    frpcSupervisor?: FrpcSupervisor;
   logger?: Logger;
   now?: () => number;
   probe?: DoctorProbe;
@@ -78,6 +84,8 @@ export interface DoctorServiceOptions {
 const REQUIRED_NODE: [number, number] = [22, 13];
 const PUBLIC_PRM_ROOT_PATH = '/.well-known/oauth-protected-resource';
 const PUBLIC_PRM_MCP_PATH = '/.well-known/oauth-protected-resource/mcp';
+const TUNNEL_RETRY_HINT =
+  'frpc 进程存活但登录失败（正在重试）：核对 FRPC_SERVER_ADDR / FRPC_SERVER_PORT / FRPC_TOKEN 与 VPS 侧 frps 是否可达。';
 const PUBLIC_RFC8414_PATH = '/.well-known/oauth-authorization-server';
 
 function isValidPrmBody(body: string | undefined): boolean {
@@ -208,6 +216,7 @@ export class DoctorService {
   private readonly getConfig: () => HubConfig;
   private readonly db?: HubDatabase;
   private readonly mcpPool?: McpPoolService;
+    private readonly frpcSupervisor?: FrpcSupervisor;
   private readonly logger: Logger;
   private readonly now: () => number;
   private readonly probe: DoctorProbe;
@@ -220,6 +229,7 @@ export class DoctorService {
     this.getConfig = options.getConfig;
     this.db = options.db;
     this.mcpPool = options.mcpPool;
+        this.frpcSupervisor = options.frpcSupervisor;
     this.logger = options.logger ?? rootLogger.child('doctor');
     this.now = options.now ?? (() => Date.now());
     this.probe = options.probe ?? {};
@@ -242,6 +252,7 @@ export class DoctorService {
 
     checks.push(await this.checkPublicHttps());
     checks.push(await this.checkExternalMcps());
+        checks.push(await this.checkFrpc());
 
     const durationMs = Math.max(0, this.now() - started);
     const summary = {
@@ -755,4 +766,115 @@ export class DoctorService {
       hint: '所有已启用外部 MCP 均不可达：先在「暴露开关矩阵」中探活并修正配置。',
     };
   }
+
+      /* ------------------------------------------------------------------------ */
+      /* 7. Built-in FRP client                                                   */
+      /* ------------------------------------------------------------------------ */
+
+      private async checkFrpc(): Promise<DoctorCheck> {
+        const name = '内置 FRPC 隧道';
+        const resolved = resolveFrpcSettings(
+          this.getConfig(),
+          this.env,
+          this.probe.findBinary ? { findBinary: this.probe.findBinary } : {},
+        );
+
+        if (!resolved.enabled) {
+          return {
+            id: 'frpc',
+            name,
+            status: 'pass',
+            detail: '内置 FRPC 未启用（配置开关为关闭）',
+            hint: '如需让 Hub 自行维护公网隧道，可在「内置 FRPC」页面打开开关。',
+          };
+        }
+
+        const status = this.frpcSupervisor ? await this.frpcSupervisor.status() : undefined;
+        const detail = [
+          `${resolved.serverAddr || '(未配置服务器)'}:${resolved.serverPort}`,
+          `${resolved.proxies.length} 个代理`,
+          `状态 ${status?.state ?? '未知'}`,
+        ].join(' · ');
+
+        // A missing *bundled* binary is actionable: the console can download it.
+        const bundledMissing = status !== undefined && status.binarySource === 'missing' && !status.bundledAvailable;
+        if (bundledMissing) {
+          return {
+            id: 'frpc',
+            name,
+            status: 'warn',
+            detail: `${detail} · 内置 ${status.bundledTarget} 版本缺失`,
+            hint: `打开「内置 FRPC」页面点击「下载内置 frpc」即可自动安装（也可运行 npm run frpc:fetch）。下载目录：data/frpc-download/。`,
+          };
+        }
+
+        if (resolved.problems.length > 0) {
+          return {
+            id: 'frpc',
+            name,
+            status: 'fail',
+            detail: `${detail} · ${resolved.problems.join('；')}`,
+            hint: '在「内置 FRPC」页面补齐 frpc 可执行文件与服务器地址（凭据只能来自 .env）。',
+          };
+        }
+
+        if (!status) {
+          return {
+            id: 'frpc',
+            name,
+            status: 'warn',
+            detail,
+            hint: '体检进程未加载 FRPC supervisor，无法确认隧道是否在线。',
+          };
+        }
+
+        if (status.state === 'running' && status.tunnel === 'connected') {
+          const external = status.external.detected
+            ? ` · 另有 ${status.external.processes.length} 个独立 frpc 进程在运行`
+            : '';
+          return {
+            id: 'frpc',
+            name,
+            status: 'warn',
+            detail: `${detail} · pid ${String(status.pid ?? '?')} · ${status.proxiesOnline} 个代理在线${external}`,
+            hint: status.external.detected
+              ? '独立 frpc 与内置 FRPC 可能争抢同一远程端口，请确认 VPS 侧实际生效的是哪一个。'
+              : '本机隧道已登录成功；公网是否可达由 public-https 检查项确认。',
+          };
+        }
+
+        if (status.state === 'running' && status.tunnel === 'conflict') {
+          return {
+            id: 'frpc',
+            name,
+            status: 'fail',
+            detail: `${detail} · 远程端口已被其他 frpc 占用`,
+            hint: '本机独立部署的 frpc 已占用同一 remotePort：停掉其中一个，或给内置 FRPC 换一个 remotePort。',
+          };
+        }
+
+        if (status.state === 'running') {
+          const external = status.external.detected
+            ? ` · 另有 ${status.external.processes.length} 个独立 frpc 进程在运行`
+            : '';
+          const retrying = status.tunnel === 'retrying' || status.tunnel === 'partial';
+          return {
+            id: 'frpc',
+            name,
+            status: 'warn',
+            detail: `${detail} · pid ${String(status.pid ?? '?')} · ${
+              status.tunnel === 'partial' ? '部分代理注册失败' : '尚未登录成功'
+            }${external}`,
+            hint: retrying ? TUNNEL_RETRY_HINT : '进程刚启动，登录结果稍后会自动刷新。',
+          };
+        }
+
+        return {
+          id: 'frpc',
+          name,
+          status: 'fail',
+          detail: `${detail}${status.lastError ? ` · ${status.lastError}` : ''}`,
+          hint: '在「内置 FRPC」页面点击「启动」，或查看日志定位登录失败原因。',
+        };
+      }
 }

@@ -6,6 +6,7 @@ import {
   ChevronDown,
   LayoutDashboard,
   ListTree,
+    Network,
   Radar,
   ScrollText,
   ShieldCheck,
@@ -31,6 +32,7 @@ const nav = [
   { to: '/tools', label: '暴露矩阵', icon: ListTree },
   { to: '/profiles', label: '场景 Profile', icon: Users },
   { to: '/security', label: '安全策略', icon: ShieldCheck },
+    { to: '/frpc', label: '内置 FRPC', icon: Network },
   { to: '/logs', label: '审计日志', icon: ScrollText },
 ];
 

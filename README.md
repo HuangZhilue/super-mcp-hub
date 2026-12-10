@@ -11,6 +11,7 @@
 - **远程开发底座 + 安全沙箱**：提供批量读文件 (`fs_batch_read`)、内联读图 (`fs_read`)、单文件多处原子补丁 (`fs_edit`)、受控 Git 快照/提交/回滚 (`git_*`，保护分支硬拦截) 与混合同步/异步终端 (`exec_*`，Windows `taskkill /T /F` 进程树清理)；路径全经 `realpath` 沙箱与凭据目录硬黑名单保护。
 - **全机 AI 资产只读扫描**：一键只读扫描本机 Antigravity、VS Code / GitHub Copilot、Copilot CLI、Hermes Agent、Claude Desktop/Code、Cursor 的 MCP 与 Skills/Rules，非破坏导入并按 Profile 与单 Tool 粒度控制暴露（支持 `flat` 扁平与 `meta` 动态路由双模式，以及默认 `direct` 直改 / `handoff` 接力双协作模式）。
 - **左右分栏 Diff 审阅 + 一键体检**：内置 `diff2html` 可视化审阅页（支持一键 Commit / Rollback）与 `npm run doctor` 全链路体检。
+- **内置 FRPC 托管（自带可执行文件）**：项目直接打包 `win32 / linux / darwin` 各架构的 `frpc`，运行时按 `process.platform` + `process.arch` 自动选中，无需本机安装 FRP。控制台一个开关即可让 Hub 托管隧道 —— 随主程序启动/退出、自动生成并校验 `frpc.toml`、异常退出指数退避重启、Windows 进程树强杀清理，并从 frpc 自身日志判定隧道是「已连通 / 登录重试中 / 端口冲突」。
 
 ---
 
@@ -67,7 +68,8 @@ HUB_PUBLIC_URL=https://mcp.your-domain.com
 1. **安全策略**：在 `workspaceRoots` 中添加允许 Gemini 读写的本地项目根目录；确认协作模式为默认的 **`direct`（Gemini 直接修改代码）**。
 2. **本地资产扫描**：点击「一键扫描」，按 Antigravity / VS Code / Copilot / Hermes / Claude / Cursor 分标签勾选需要导入的外部 MCP 与 Skills（严格只读扫描，绝不修改原工具配置）。
 3. **暴露开关矩阵**：为当前 Profile 勾选要暴露的内置工具、外部 MCP（支持展开到单 Tool 粒度及覆写 `readOnlyHint`）与 Skills。若启用工具总数超过 25–30 个，建议一键切换为 `meta` 模式。
-4. **仪表盘**：点击「一键体检 (Doctor)」核查系统状态；顶栏支持快速切换 Profile / `flat|meta` / `direct|handoff`；必要时可点击红色按钮「紧急吊销全部授权」。
+4. **内置 FRPC（可选）**：如果想让 Hub 自己托管 FRP 隧道，先在 `.env` 填好 `FRPC_BIN` / `FRPC_SERVER_ADDR` / `FRPC_SERVER_PORT` / `FRPC_TOKEN`，再到「内置 FRPC」页打开总开关即可随主程序启停。
+5. **仪表盘**：点击「一键体检 (Doctor)」核查系统状态；顶栏支持快速切换 Profile / `flat|meta` / `direct|handoff`；必要时可点击红色按钮「紧急吊销全部授权」。
 
 ---
 
@@ -97,6 +99,7 @@ npm run doctor -- --no-color
 | `workspaces` / `git-repos` | `workspaceRoots` 目录存在性及是否已初始化为 Git 仓库 |
 | `public-https` | 公网 `${HUB_PUBLIC_URL}` 的双路径 PRM (`/.well-known/oauth-protected-resource` 与 `/mcp`)、RFC 8414 元数据返回 `200`，以及 `HEAD /mcp` 未鉴权返回 `401` + `WWW-Authenticate: Bearer` |
 | `external-mcps` | 当前 Profile 已启用的外部 MCP 懒加载探活连通性与工具数 |
+| `frpc` | 内置 FRPC 状态：开关关闭时直接 `pass`；开启时校验 frpc 可执行文件、服务器地址，并根据 frpc 日志判定「已连通 / 登录重试中 / 端口冲突 / 进程异常」 |
 
 ---
 
@@ -106,9 +109,89 @@ npm run doctor -- --no-color
 
 ### 方案 A（主推）：FRP + VPS Nginx
 
-#### 1. 本机 `frpc.toml`
+#### 0. 懒人模式：内置 FRPC（Hub 自己托管隧道，且自带 frpc 二进制）
 
-仅转发 `127.0.0.1:3333` 到 VPS 的本地回环端口（例如 `13333`）：
+「内置」是字面意义上的内置 —— **项目里直接打包了各平台的 `frpc` 可执行文件**，无需你本机安装：
+
+```text
+server/vendor/frpc/
+├── win32-x64/frpc.exe
+├── win32-arm64/frpc.exe
+├── linux-x64/frpc
+├── linux-arm64/frpc
+├── darwin-arm64/frpc
+└── darwin-x64/frpc
+```
+
+运行时按 **`process.platform` + `process.arch`** 自动选中对应目录，所以同一份代码在 Windows（`.exe`）、Linux、macOS 上都能直接跑，不做任何 OS 嗅探魔法。
+
+**打开「内置 FRPC」页面即可自检**：顶部「内置 frpc 自检」会显示当前系统需要的目标目录是否就绪；缺失时点「下载当前平台」按钮，程序会把 frpc 直接下载并安装进 `server/vendor/frpc/<target>/`，然后立刻可用（开关已开则自动接上启动）。
+
+也可以用命令行预置：
+
+```powershell
+npm run frpc:fetch        # 只下载当前平台的 frpc
+npm run frpc:fetch:all    # 下载全部 6 个平台（约 86 MB）
+```
+
+> 二进制不入库（`.gitignore` 已排除 `server/vendor/frpc/**/*`，仅保留 `.gitkeep`），由页面按钮或上面的命令按需下载 —— 与 `node_modules` 同理。
+
+#### ⚠️ 杀毒软件会拦下载（实测踩过）
+
+部分杀毒软件（含 Windows Defender 的某些启发式规则）会把 `frpc` 判定为风险程序并隔离下载文件。程序的应对：
+
+| 机制 | 说明 |
+| :--- | :--- |
+| 下载目录在项目内 | 落在 `data/frpc-download/`（可加入白名单），**不再使用系统临时目录** —— 临时目录常被安全软件静默清空，导致解压中途失败。 |
+| 安装后强制冒烟测试 | 复制到 vendor 后立即执行 `frpc -v`。**仅校验签名不够**：被截断的文件仍保留正确魔数，但无法执行。失败即删除并报错。 |
+| 明确报「疑似杀毒拦截」 | 解压/写入/执行失败时会返回 `antivirusSuspect: true`，页面直接列出需要加白名单的两个目录并提供复制按钮。 |
+
+遇到拦截时，把页面提示的 `data/frpc-download` 与 `server/vendor/frpc` 加入杀毒白名单，再点一次下载即可。
+
+然后在 `.env` 填 `FRPC_SERVER_ADDR`、`FRPC_SERVER_PORT`、`FRPC_TOKEN`（**`FRPC_BIN` 留空**即用内置版本），再打开控制台 **`http://127.0.0.1:3334/#/frpc`** 的总开关。
+
+打开后 `frpc` 会**随主程序启动、随主程序退出**：Hub 自动生成 `data/frpc/frpc.toml`（含凭据注入）、先跑 `frpc verify` 再拉起子进程，并在异常退出时按指数退避自动重启。停止时用 `taskkill /T /F` 杀掉整棵进程树，不会留僵尸进程。
+
+需要知道的几个设计点：
+
+| 行为 | 说明 |
+| :--- | :--- |
+| 内置优先 | 未配置 `FRPC_BIN` / `binaryPath` 时**永远**使用内置版本；显式填写才会覆盖，并在界面提示「当前使用外部 frpc」。 |
+| 按平台自动选 | 只依赖 `process.platform` + `process.arch`；`win32-x64`、`linux-arm64`、`darwin-arm64` 等都各自独立，互不干扰。 |
+| 自检 + 按钮下载 | 页面顶部走 `GET /api/admin/frpc/bundled` 自检；缺失时 `POST /api/admin/frpc/bundled/download` 直接装进 vendor 目录，无需手工解压。 |
+| 配置分 5 个标签页 | 「基础 / 认证 / 传输·代理 / TLS / 日志」，覆盖 `frpc` 的连接、鉴权、上游代理、证书与日志全部常用项。 |
+| 上游代理一键 v2rayN | 「传输 / 代理」页的「v2rayN 默认」按钮填入 `socks5://127.0.0.1:10808`（v2rayN / v2rayA 的默认 SOCKS 入站，HTTP 入站通常为 `10809`）。 |
+
+#### 可配置项一览
+
+| 分组 | 字段 |
+| :--- | :--- |
+| 基础 | `serverAddr`、`serverPort`、`user`、`dnsServer`、`udpPacketSize`、`binaryPath`、`autoRestart`、`strictConfig` |
+| 认证 | `auth.method`（`token` / `oidc`）、`auth.tokenEnv`、`auth.oidc.{clientID,clientSecretEnv,audience,tokenEndpointURL}`、`auth.additionalScopes` |
+| 传输 / 代理 | `transport.protocol`、`transport.proxyURL`、`transport.tcpMux`、`heartbeatInterval`、`heartbeatTimeout`、`poolCount`、`dialServerTimeout` |
+| TLS | `tls.enable`、`tls.serverName`、`tls.certFile`、`tls.keyFile`、`tls.trustedCaFile`、`tls.disableCustomTLSFirstByte` |
+| 日志 | `log.to`、`log.level`、`log.maxDays`、`log.disablePrintColor` |
+| 每条代理 | `bandwidthLimit`、`bandwidthLimitMode`、`useEncryption`、`useCompression`、`proxyProtocolVersion`；http/https 额外支持 `locations`、`hostHeaderRewrite`、`httpUser`、`httpPasswordEnv`、`requestHeaders`、`responseHeaders` |
+
+> **代理密码同样只放在 `.env`**：`httpPasswordEnv` 填的是变量名，值不会被写入 `hub.config.json`，也不会回传浏览器。
+
+> **`transport.proxyURL` 的作用**：让 `frpc` 先经由本机代理去连接 VPS 的 `frps`（适用于 VPS 被墙或需要统一出口的场景）。它只影响**控制连接与隧道流量**，不影响 Hub 自身的出站请求。
+| `loginFailExit = false` | VPS 暂时不可达时 frpc 会持续重试，而不是首次登录失败就永久退出。 |
+| 隧道状态取自日志 | 「进程存活」不等于「隧道连通」。控制台从 frpc 自己的日志里读取 `login to server success` / `start proxy success` / `port already used`，因此会区分 **已连通 / 部分代理失败 / 端口冲突 / 登录重试中**。 |
+| Admin 端口硬拦截 | 任何 `localPort = 3334` 的代理在保存时直接 `400` 拒绝，双端口隔离红线不由用户配置决定。 |
+| 凭据只在 `.env` | `FRPC_TOKEN` / `FRPC_TLS_ENABLE` 永不写入 `hub.config.json`，也不会回传浏览器；控制台只显示「已配置 / 未配置」。 |
+| `strictConfig` 默认关闭 | 带工具专属段（如 frpmgr 自动写入的 `[frpmgr]`）的配置在严格模式下会被 `frpc verify` 判为未知字段。 |
+
+> **⚠️ 与已独立部署的 frpc（如 frpmgr / Frpc-Desktop）并存**
+> FRP 服务器对同一个 `remotePort` 只允许一个客户端注册。如果本机已经有独立 frpc 映射了 `13333`，内置 FRPC 会登录成功但代理注册失败，控制台会明确显示 **「端口冲突 / port already used」**。此时请二选一：
+> - 停掉独立 frpc，只让内置 FRPC 负责该隧道；或
+> - 给内置 FRPC 换一个 `remotePort`（并同步修改 VPS Nginx 的 `proxy_pass`）。
+>
+> 注意 frpmgr 是以**库的形式内嵌** frpc 的，`tasklist` 里只能看到 `frpmgr.exe`，因此「进程名探测」不会命中它 —— 端口冲突会由上面那行日志如实暴露出来。
+
+#### 1. 本机 `frpc.toml`（手工维护模式）
+
+如果更愿意自己管理 frpc（例如继续用 frpmgr），把它配成仅转发 `127.0.0.1:3333` 到 VPS 的本地回环端口（例如 `13333`）：
 
 ```toml
 serverAddr = "your.vps.ip"

@@ -15,6 +15,10 @@ import {
   annotationOverrideSchema,
   codingModeSchema,
   exposeModeSchema,
+    frpcLogSchema,
+    frpcTlsSchema,
+    frpcTransportSchema,
+    hubConfigSchema,
   profileSchema,
   type ConfigStore,
   type HubConfig,
@@ -23,6 +27,9 @@ import type { HubDatabase } from '../../core/db.js';
 import type { HubEnv } from '../../core/env.js';
 import { redactText, rootLogger, type Logger } from '../../core/logger.js';
 import { DoctorService, type DoctorProbe } from '../doctor/doctor.service.js';
+import { resolveProxy, validateProxyTargets } from '../frpc/frpc.config.js';
+import type { FrpcSupervisor } from '../frpc/frpc.supervisor.js';
+import type { FrpcVendorService } from '../frpc/frpc.vendor.js';
 import type { ToolRegistryService } from '../gateway/tool-registry.service.js';
 import type { McpPoolService } from '../mcp-pool/mcp-pool.service.js';
 import type { OAuthStore } from '../oauth/oauth.store.js';
@@ -43,6 +50,10 @@ export interface AdminRouterOptions {
   skillsService: SkillsService;
   discoveryService?: DiscoveryService;
   reviewService?: ReviewService;
+    /** Built-in FRPC supervisor — the only component allowed to spawn `frpc`. */
+    frpcSupervisor?: FrpcSupervisor;
+    /** Manages the bundled frpc binaries (self-check + on-demand download). */
+    frpcVendor?: FrpcVendorService;
   /** Runs `npm run dev` (or another launcher) and restarts the process. */
   restartProcess?: () => void;
   doctorProbe?: DoctorProbe;
@@ -108,6 +119,97 @@ const annotationsSchema = z.object({
 const revokeSchema = z.object({
   clearDcrClients: z.boolean().optional(),
 });
+
+const frpcSettingsSchema = z
+  .object({
+    enabled: z.boolean().optional(),
+    binaryPath: z.string().optional(),
+    serverAddr: z.string().optional(),
+    serverPort: z.number().int().min(0).max(65535).optional(),
+    user: z.string().optional(),
+    dnsServer: z.string().optional(),
+    udpPacketSize: z.number().int().min(0).max(65535).optional(),
+    configPath: z.string().optional(),
+    autoRestart: z.boolean().optional(),
+    strictConfig: z.boolean().optional(),
+    auth: z
+      .object({
+        method: z.enum(['token', 'oidc']).optional(),
+        tokenEnv: z.string().optional(),
+        additionalScopes: z.array(z.enum(['HeartBeats', 'NewWorkConns'])).optional(),
+        oidc: z
+          .object({
+            clientID: z.string().optional(),
+            clientSecretEnv: z.string().optional(),
+            audience: z.string().optional(),
+            tokenEndpointURL: z.string().optional(),
+          })
+          .strict()
+          .optional(),
+      })
+      .strict()
+      .optional(),
+    transport: frpcTransportSchema.partial().optional(),
+    tls: frpcTlsSchema.partial().optional(),
+    log: frpcLogSchema.partial().optional(),
+  })
+  .strict();
+
+const frpcProxyBodySchema = z
+  .object({
+    name: z
+      .string()
+      .min(1)
+      .max(64)
+      .regex(/^[A-Za-z0-9_-]+$/, 'proxy name may only contain letters, digits, "_" and "-"'),
+    type: z.enum(['tcp', 'udp', 'http', 'https', 'stcp', 'sudp']).optional(),
+    localIP: z.string().min(1).optional(),
+    localPort: z.number().int().min(1).max(65535).nullable().optional(),
+    remotePort: z.number().int().min(1).max(65535).nullable().optional(),
+    customDomains: z.array(z.string().min(1)).optional(),
+    subdomain: z.string().min(1).nullable().optional(),
+    secretKey: z.string().min(1).nullable().optional(),
+    enabled: z.boolean().optional(),
+        // http / https
+        locations: z.array(z.string().min(1)).optional(),
+        hostHeaderRewrite: z.string().optional(),
+        httpUser: z.string().optional(),
+        /** `.env` variable name — the password itself is never accepted here. */
+        httpPasswordEnv: z.string().optional(),
+        requestHeaders: z.record(z.string()).optional(),
+        responseHeaders: z.record(z.string()).optional(),
+        // per-proxy transport
+        bandwidthLimit: z.string().optional(),
+        bandwidthLimitMode: z.enum(['client', 'server']).nullable().optional(),
+        useEncryption: z.boolean().optional(),
+        useCompression: z.boolean().optional(),
+        proxyProtocolVersion: z.enum(['', 'v1', 'v2']).optional(),
+  })
+  .strict();
+
+const frpcProxiesSchema = z.object({ proxies: z.array(frpcProxyBodySchema).max(50) }).strict();
+
+type FrpcProxyBody = z.infer<typeof frpcProxyBodySchema>;
+
+/** Applies a proxy patch while translating `null` into "remove the key". */
+function mergeFrpcProxy(existing: HubConfig['frpc']['proxies'][number] | undefined, body: FrpcProxyBody) {
+  const merged = {
+    ...(existing ?? {}),
+    ...body,
+  } as Record<string, unknown>;
+  // Optional scalar fields: `null` (or absent) means "use the schema default".
+  for (const key of [
+    'localPort',
+    'remotePort',
+    'subdomain',
+    'secretKey',
+    'bandwidthLimitMode',
+  ]) {
+    if (merged[key] === null || merged[key] === undefined) delete merged[key];
+  }
+  if (body.enabled === undefined && existing?.enabled === undefined) delete merged.enabled;
+  return merged;
+}
 
 function sendError(res: Response, status: number, error: string, message: string, extra?: unknown): void {
   res.status(status).json({ error, message, ...(extra !== undefined ? { extra } : {}) });
@@ -290,6 +392,7 @@ export function createAdminRouter(options: AdminRouterOptions): Router {
         getConfig: config,
         db: options.db,
         mcpPool: options.mcpPool,
+                ...(options.frpcSupervisor ? { frpcSupervisor: options.frpcSupervisor } : {}),
         logger: logger.child('doctor'),
         now,
         ...(options.doctorProbe ? { probe: options.doctorProbe } : {}),
@@ -856,6 +959,278 @@ export function createAdminRouter(options: AdminRouterOptions): Router {
         });
       }
     }, 150).unref?.();
+  });
+
+  /* ------------------------------------------------------------------------ */
+  /* Built-in FRPC                                                            */
+  /* ------------------------------------------------------------------------ */
+
+  /** Resolves the supervisor or answers 503 when this app has none. */
+  const requireFrpc = (res: Response): FrpcSupervisor | undefined => {
+    if (!options.frpcSupervisor) {
+      sendError(res, 503, 'frpc_unavailable', '内置 FRPC 托管服务不可用（Admin 应用未注入 supervisor）');
+      return undefined;
+    }
+    return options.frpcSupervisor;
+  };
+
+  router.get(
+    '/frpc',
+    asyncHandler(async (_req, res) => {
+      const supervisor = requireFrpc(res);
+      if (!supervisor) return;
+      const status = await supervisor.status();
+      res.status(200).json({
+        status,
+        logs: supervisor.getLogs(120),
+          bundled: options.frpcVendor ? await options.frpcVendor.summarize() : null,
+        env: {
+          gatewayPort: options.env.gatewayPort,
+          adminPort: options.env.adminPort,
+          publicUrl: options.env.hubPublicUrl,
+        },
+      });
+    }),
+  );
+
+    /* ------------------------------------------------------------------------ */
+    /* Bundled frpc binaries (self-check + on-demand download)                   */
+    /* ------------------------------------------------------------------------ */
+
+    const requireVendor = (res: Response): FrpcVendorService | undefined => {
+      if (!options.frpcVendor) {
+        sendError(res, 503, 'frpc_vendor_unavailable', '内置 frpc 管理服务不可用');
+        return undefined;
+      }
+      return options.frpcVendor;
+    };
+
+    /** What the host needs, what is installed, and where downloads land. */
+    router.get(
+      '/frpc/bundled',
+      asyncHandler(async (_req, res) => {
+        const vendor = requireVendor(res);
+        if (!vendor) return;
+        res.status(200).json({ bundled: await vendor.summarize() });
+      }),
+    );
+
+    const downloadBodySchema = z
+      .object({
+        platform: z.string().min(1).max(32),
+        arch: z.string().min(1).max(32),
+      })
+      .strict();
+
+    /** Downloads one target straight into the bundled vendor directory. */
+    router.post(
+      '/frpc/bundled/download',
+      asyncHandler(async (req, res) => {
+        const vendor = requireVendor(res);
+        if (!vendor) return;
+        const parsed = downloadBodySchema.safeParse(req.body ?? {});
+        if (!parsed.success) {
+          sendError(res, 400, 'invalid_body', 'platform and arch are required');
+          return;
+        }
+
+        const result = await vendor.download(parsed.data.platform, parsed.data.arch);
+        logger.info('bundled frpc download finished', {
+          target: result.target,
+          ok: result.ok,
+          antivirusSuspect: result.antivirusSuspect,
+        });
+
+        // A successful download can make the built-in FRPC startable without any
+        // further action, so re-apply the switch when it is enabled.
+        let applied: { ok: boolean; message: string } | undefined;
+        if (result.ok && options.frpcSupervisor && config().frpc.enabled) {
+          applied = await options.frpcSupervisor.applyConfig();
+        }
+
+        res.status(result.ok ? 200 : 409).json({
+          ...result,
+          ...(applied ? { applied } : {}),
+          bundled: await vendor.summarize(),
+          status: options.frpcSupervisor ? await options.frpcSupervisor.status() : null,
+        });
+      }),
+    );
+
+    router.delete('/frpc/bundled/:platform/:arch', (req: Request, res: Response) => {
+      const vendor = requireVendor(res);
+      if (!vendor) return;
+      const platform = req.params.platform ?? '';
+      const arch = req.params.arch ?? '';
+      if (platform === '' || arch === '') {
+        sendError(res, 400, 'invalid_body', 'platform and arch are required');
+        return;
+      }
+      const result = vendor.remove(platform, arch);
+      res.status(result.ok ? 200 : 500).json(result);
+    });
+
+  router.put(
+    '/frpc',
+    asyncHandler(async (req, res) => {
+      const supervisor = requireFrpc(res);
+      if (!supervisor) return;
+      const parsed = frpcSettingsSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        const issues = parsed.error.issues.map((i) => `${i.path.join('.') || 'root'}: ${i.message}`);
+        sendError(res, 400, 'invalid_body', issues.join('; '));
+        return;
+      }
+      const patch = parsed.data;
+      await options.configStore.update((draft) => {
+              const { auth, transport, tls, log, ...scalars } = patch;
+              Object.assign(draft.frpc, scalars);
+              if (auth !== undefined) {
+                draft.frpc.auth = {
+                  ...draft.frpc.auth,
+                  ...(auth.method !== undefined ? { method: auth.method } : {}),
+                  ...(auth.tokenEnv !== undefined ? { tokenEnv: auth.tokenEnv } : {}),
+                  ...(auth.additionalScopes !== undefined ? { additionalScopes: auth.additionalScopes } : {}),
+                  // Nested objects must be merged, not replaced, or saving the auth
+                  // method would silently wipe the OIDC block.
+                  ...(auth.oidc !== undefined ? { oidc: { ...draft.frpc.auth.oidc, ...auth.oidc } } : {}),
+                };
+              }
+              if (transport !== undefined) {
+                draft.frpc.transport = { ...draft.frpc.transport, ...transport };
+              }
+              if (tls !== undefined) {
+                draft.frpc.tls = { ...draft.frpc.tls, ...tls };
+              }
+              if (log !== undefined) {
+                draft.frpc.log = { ...draft.frpc.log, ...log };
+              }
+        return draft;
+      });
+      const applied = await supervisor.applyConfig();
+      logger.info('frpc settings updated', { keys: Object.keys(patch), applied: applied.ok });
+      const [status, logs] = [await supervisor.status(), supervisor.getLogs(120)];
+      res.status(applied.ok ? 200 : 409).json({
+        applied,
+        status,
+        logs,
+        config: config().frpc,
+      });
+    }),
+  );
+
+  router.put(
+    '/frpc/proxies',
+    asyncHandler(async (req, res) => {
+      const supervisor = requireFrpc(res);
+      if (!supervisor) return;
+      const parsed = frpcProxiesSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        const issues = parsed.error.issues.map((i) => `${i.path.join('.') || 'root'}: ${i.message}`);
+        sendError(res, 400, 'invalid_body', issues.join('; '));
+        return;
+      }
+      const existing = new Map(config().frpc.proxies.map((proxy) => [proxy.name, proxy]));
+            const merged = parsed.data.proxies.map((body) => mergeFrpcProxy(existing.get(body.name), body));
+
+            // Re-validate the whole candidate config: a structural error (missing
+            // remotePort, duplicate name) and an Admin-port mapping both have to be a
+            // 400 here rather than a tunnel that refuses to start at the next boot.
+            let proxies: HubConfig['frpc']['proxies'];
+      try {
+              proxies = hubConfigSchema.parse({
+                ...config(),
+                frpc: { ...config().frpc, proxies: merged },
+              }).frpc.proxies;
+      } catch (error) {
+        sendError(
+          res,
+          400,
+          'invalid_body',
+          redactText(error instanceof Error ? error.message : String(error)),
+        );
+        return;
+      }
+
+            const isolationProblems = validateProxyTargets(
+              proxies.filter((proxy) => proxy.enabled).map((proxy) => resolveProxy(proxy, options.env.gatewayPort)),
+              options.env,
+            );
+            if (isolationProblems.length > 0) {
+              sendError(res, 400, 'admin_port_isolation', isolationProblems.join('；'));
+              return;
+            }
+
+            await options.configStore.update((draft) => {
+              draft.frpc.proxies = proxies;
+              return draft;
+            });
+
+      const applied = await supervisor.applyConfig();
+      res.status(applied.ok ? 200 : 409).json({
+        applied,
+        status: await supervisor.status(),
+        proxies: config().frpc.proxies,
+      });
+    }),
+  );
+
+  router.post(
+    '/frpc/start',
+    asyncHandler(async (_req, res) => {
+      const supervisor = requireFrpc(res);
+      if (!supervisor) return;
+      const result = await supervisor.start();
+      logger.info('frpc start requested', { ok: result.ok });
+      res.status(result.ok ? 200 : 409).json({ ...result, status: await supervisor.status() });
+    }),
+  );
+
+  router.post(
+    '/frpc/stop',
+    asyncHandler(async (_req, res) => {
+      const supervisor = requireFrpc(res);
+      if (!supervisor) return;
+      const result = await supervisor.stop('stopped from console');
+      logger.info('frpc stop requested', { ok: result.ok });
+      res.status(result.ok ? 200 : 500).json({ ...result, status: await supervisor.status() });
+    }),
+  );
+
+  router.post(
+    '/frpc/restart',
+    asyncHandler(async (_req, res) => {
+      const supervisor = requireFrpc(res);
+      if (!supervisor) return;
+      const result = await supervisor.restart();
+      logger.info('frpc restart requested', { ok: result.ok });
+      res.status(result.ok ? 200 : 409).json({ ...result, status: await supervisor.status() });
+    }),
+  );
+
+  router.post(
+    '/frpc/verify',
+    asyncHandler(async (_req, res) => {
+      const supervisor = requireFrpc(res);
+      if (!supervisor) return;
+      const result = await supervisor.verify();
+      res.status(200).json({ ...result, status: await supervisor.status() });
+    }),
+  );
+
+  router.get('/frpc/logs', (req: Request, res: Response) => {
+    const supervisor = requireFrpc(res);
+    if (!supervisor) return;
+    const limitRaw = Number(req.query.limit ?? 200);
+    const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(1, Math.trunc(limitRaw)), 400) : 200;
+    res.status(200).json({ logs: supervisor.getLogs(limit) });
+  });
+
+  router.delete('/frpc/logs', (_req: Request, res: Response) => {
+    const supervisor = requireFrpc(res);
+    if (!supervisor) return;
+    supervisor.clearLogs();
+    res.status(200).json({ cleared: true, logs: [] });
   });
 
   router.use((req: Request, res: Response) => {

@@ -12,7 +12,8 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "doctor": "tsx src/doctor.cli.ts"
+      "doctor": "tsx src/doctor.cli.ts",
+      "frpc:fetch": "node ../scripts/fetch-frpc.mjs --if-missing"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
