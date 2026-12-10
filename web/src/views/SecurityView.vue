@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue';
 import {
+  FolderOpen,
   FolderTree,
   GitBranch,
   Globe,
@@ -28,7 +29,7 @@ const publicDiffReview = ref(false);
 const allowReviewActions = ref(false);
 const codingMode = ref<'direct' | 'handoff'>('direct');
 
-const newRoot = ref('');
+const pickingRoot = ref(false);
 const newBranch = ref('');
 const newPattern = ref('');
 const newPatternError = ref<string | null>(null);
@@ -82,21 +83,27 @@ function markDirty(): void {
   if (blockedPatterns.value.length > 0) validatePatterns();
 }
 
-function addRoot(): void {
-  const value = newRoot.value.trim();
-  if (!value) return;
-  if (workspaceRoots.value.includes(value)) {
+function addRoot(value: string): void {
+  const root = value.trim();
+  if (!root) return;
+  if (workspaceRoots.value.includes(root)) {
     pushToast('warn', '该目录已在白名单中。');
     return;
   }
-  workspaceRoots.value = [...workspaceRoots.value, value];
-  newRoot.value = '';
+  workspaceRoots.value = [...workspaceRoots.value, root];
   markDirty();
 }
 
-function removeRoot(index: number): void {
-  workspaceRoots.value = workspaceRoots.value.filter((_, i) => i !== index);
-  markDirty();
+async function pickRoot(): Promise<void> {
+  pickingRoot.value = true;
+  try {
+    const { path } = await api.pickWorkspaceDirectory();
+    if (path) addRoot(path);
+  } catch (err) {
+    pushToast('bad', `选择工作区目录失败：${describeError(err)}`);
+  } finally {
+    pickingRoot.value = false;
+  }
 }
 
 function addBranch(): void {
@@ -108,6 +115,11 @@ function addBranch(): void {
   }
   protectedBranches.value = [...protectedBranches.value, value];
   newBranch.value = '';
+  markDirty();
+}
+
+function removeRoot(index: number): void {
+  workspaceRoots.value = workspaceRoots.value.filter((_, i) => i !== index);
   markDirty();
 }
 
@@ -178,7 +190,7 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div class="space-y-4">
+  <div class="min-w-0 space-y-4">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div>
         <h1 class="text-base font-semibold tracking-tight">安全策略与工作区</h1>
@@ -211,7 +223,7 @@ onMounted(async () => {
         </h2>
         <span class="text-2xs text-ink-500">Profile 可单独覆盖</span>
       </div>
-      <div class="grid gap-3 px-4 py-3 md:grid-cols-2">
+      <div class="grid min-w-0 gap-3 px-4 py-3 md:grid-cols-2">
         <button
           class="rounded-lg border px-3 py-3 text-left transition-colors"
           :class="
@@ -252,7 +264,7 @@ onMounted(async () => {
       </div>
     </section>
 
-    <div class="grid gap-3 xl:grid-cols-2">
+    <div class="grid min-w-0 gap-3 xl:grid-cols-2">
       <!-- Workspace roots -->
       <section class="panel">
         <div class="panel-head">
@@ -262,7 +274,7 @@ onMounted(async () => {
           </h2>
           <span class="badge badge-idle">{{ workspaceRoots.length }}</span>
         </div>
-        <div class="space-y-2 px-4 py-3">
+        <div class="min-w-0 space-y-2 px-4 py-3">
           <ul v-if="workspaceRoots.length" class="space-y-1">
             <li
               v-for="(root, index) in workspaceRoots"
@@ -283,16 +295,14 @@ onMounted(async () => {
           <p v-else class="rounded-md border border-dashed border-ink-700 px-3 py-4 text-center text-2xs text-ink-500">
             尚未配置白名单。所有 <span class="mono">fs_* / git_* / exec_*</span> 调用都会被沙箱拒绝。
           </p>
-          <div class="flex items-center gap-2">
-            <input
-              v-model="newRoot"
-              class="input mono"
-              placeholder="D:\Projects\demo-repo"
-              @keydown.enter.prevent="addRoot"
-            />
-            <button class="btn shrink-0" @click="addRoot"><Plus :size="12" />添加</button>
+          <div class="flex flex-wrap items-center gap-2">
+            <button class="btn min-h-9 w-full sm:w-auto" :disabled="pickingRoot" @click="pickRoot">
+              <FolderOpen :size="13" />
+              {{ pickingRoot ? '正在打开文件夹…' : '浏览并添加文件夹' }}
+            </button>
+            <span class="text-2xs text-ink-500">通过 Windows 文件夹选择窗口添加现有目录。</span>
           </div>
-          <p class="flex items-start gap-1.5 text-2xs text-ink-500">
+          <p class="flex min-w-0 items-start gap-1.5 break-words text-2xs leading-relaxed text-ink-500">
             <ShieldCheck :size="11" class="mt-0.5 shrink-0 text-ok" />
             所有路径经 <span class="mono">fs.realpathSync</span> 校验，封死 <span class="mono">..</span>
             穿越与符号链接逃逸；<span class="mono">~/.ssh</span>、<span class="mono">~/.aws</span>、
@@ -312,7 +322,7 @@ onMounted(async () => {
           </h2>
           <span class="badge badge-idle">{{ protectedBranches.length }}</span>
         </div>
-        <div class="space-y-2 px-4 py-3">
+        <div class="min-w-0 space-y-2 px-4 py-3">
           <div class="flex flex-wrap gap-1.5">
             <span
               v-for="(branch, index) in protectedBranches"

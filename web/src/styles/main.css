@@ -1,4 +1,5 @@
 @import 'diff2html/bundles/css/diff2html.min.css';
+@import 'highlight.js/styles/github-dark.css';
 
 @tailwind base;
 @tailwind components;
@@ -38,15 +39,15 @@
 
 @layer components {
   .panel {
-    @apply rounded-lg border border-ink-700 bg-ink-850 shadow-panel;
+    @apply min-w-0 rounded-lg border border-ink-700 bg-ink-850 shadow-panel;
   }
 
   .panel-head {
-    @apply flex items-center justify-between gap-3 border-b border-ink-700 px-4 py-3;
+    @apply flex flex-wrap items-center justify-between gap-3 border-b border-ink-700 px-4 py-3;
   }
 
   .panel-title {
-    @apply flex items-center gap-2 text-sm font-semibold tracking-tight text-ink-100;
+    @apply flex min-w-0 items-center gap-2 text-sm font-semibold tracking-tight text-ink-100;
   }
 
   .btn {
@@ -109,6 +110,7 @@
 
   .mono {
     font-family: ui-monospace, SFMono-Regular, 'Cascadia Mono', Consolas, monospace;
+    overflow-wrap: anywhere;
   }
 
   .table-dense {
@@ -122,6 +124,12 @@
   }
   .table-dense tbody tr:hover {
     @apply bg-ink-800/60;
+  }
+}
+
+@media (max-width: 640px) {
+  .btn {
+    min-height: 2.5rem;
   }
 }
 

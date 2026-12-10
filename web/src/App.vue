@@ -85,7 +85,7 @@ onMounted(() => {
   <div v-else class="flex min-h-full flex-col">
     <!-- ================= Top bar ================= -->
     <header class="sticky top-0 z-30 border-b border-ink-700 bg-ink-900/95 backdrop-blur">
-      <div class="flex h-14 items-center gap-3 px-4">
+      <div class="flex min-h-14 flex-wrap items-center gap-2 px-3 py-2 sm:gap-3 sm:px-4">
         <!-- Brand -->
         <router-link to="/" class="flex shrink-0 items-center gap-2">
           <span class="flex h-7 w-7 items-center justify-center rounded-md bg-accent-dim text-accent">
@@ -100,7 +100,7 @@ onMounted(() => {
         </router-link>
 
         <!-- Nav -->
-        <nav class="ml-2 hidden items-center gap-0.5 lg:flex">
+        <nav class="ml-2 hidden items-center gap-0.5 2xl:flex">
           <router-link
             v-for="item in nav"
             :key="item.to"
@@ -117,11 +117,11 @@ onMounted(() => {
           </router-link>
         </nav>
 
-        <div class="flex-1" />
+        <div class="hidden flex-1 2xl:block" />
 
         <!-- Gateway status lamp -->
         <div
-          class="hidden items-center gap-2 rounded-md border border-ink-700 bg-ink-850 px-2.5 py-1.5 md:flex"
+          class="hidden items-center gap-2 rounded-md border border-ink-700 bg-ink-850 px-2.5 py-1.5 2xl:flex"
           :title="`Gateway ${hub.state.status?.ports.gateway ?? 3333} 健康检查`"
         >
           <span class="relative flex h-2 w-2">
@@ -146,7 +146,7 @@ onMounted(() => {
         <!-- Profile quick switch -->
         <div class="relative">
           <button
-            class="btn"
+            class="btn min-h-9"
             :disabled="busy"
             :aria-expanded="profileOpen"
             @click="profileOpen = !profileOpen"
@@ -190,7 +190,7 @@ onMounted(() => {
         <!-- Flat / Meta -->
         <div class="flex overflow-hidden rounded-md border border-ink-600">
           <button
-            class="px-2.5 py-1.5 text-2xs font-medium transition-colors"
+            class="min-h-9 px-2.5 py-1.5 text-2xs font-medium transition-colors"
             :class="exposeMode === 'flat' ? 'bg-ink-700 text-ink-100' : 'text-ink-400 hover:text-ink-100'"
             :disabled="busy"
             @click="exposeMode !== 'flat' && toggleExpose()"
@@ -198,7 +198,7 @@ onMounted(() => {
             Flat
           </button>
           <button
-            class="border-l border-ink-600 px-2.5 py-1.5 text-2xs font-medium transition-colors"
+            class="min-h-9 border-l border-ink-600 px-2.5 py-1.5 text-2xs font-medium transition-colors"
             :class="exposeMode === 'meta' ? 'bg-violet-dim text-violet' : 'text-ink-400 hover:text-ink-100'"
             :disabled="busy"
             @click="exposeMode !== 'meta' && toggleExpose()"
@@ -209,7 +209,7 @@ onMounted(() => {
 
         <!-- Coding mode badge (one-click switch) -->
         <button
-          class="badge px-2.5 py-1.5 text-2xs"
+          class="badge min-h-9 px-2.5 py-1.5 text-2xs"
           :class="codingMode === 'direct' ? 'badge-accent' : 'badge-violet'"
           :title="
             codingMode === 'direct'
@@ -225,22 +225,23 @@ onMounted(() => {
 
         <!-- Emergency revoke -->
         <button
-          class="btn btn-danger"
+          class="btn btn-danger min-h-9 px-2 sm:px-3"
+          aria-label="紧急吊销全部 Gemini 授权"
           title="立即吊销全部 Gemini 授权 Token 与授权码"
           @click="revokeOpen = true"
         >
           <ShieldCheck :size="13" />
-          紧急吊销全部 Gemini 授权
+          <span class="hidden sm:inline">紧急吊销</span>
         </button>
       </div>
 
       <!-- Compact nav for small screens -->
-      <nav class="flex items-center gap-0.5 overflow-x-auto border-t border-ink-800 px-2 py-1 lg:hidden">
+      <nav class="flex items-center gap-0.5 overflow-x-auto border-t border-ink-800 px-2 py-1 2xl:hidden">
         <router-link
           v-for="item in nav"
           :key="item.to"
           :to="item.to"
-          class="flex shrink-0 items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs"
+          class="flex min-h-9 shrink-0 items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs"
           :class="route.path === item.to ? 'bg-ink-800 text-ink-100' : 'text-ink-300'"
         >
           <component :is="item.icon" :size="13" />
@@ -257,7 +258,7 @@ onMounted(() => {
     </header>
 
     <!-- ================= Page ================= -->
-    <main class="mx-auto w-full max-w-[1600px] flex-1 px-4 py-4">
+    <main class="mx-auto min-w-0 w-full max-w-[1600px] flex-1 px-3 py-3 sm:px-4 sm:py-4">
       <router-view />
     </main>
 

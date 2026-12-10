@@ -6,6 +6,7 @@
  * isolation guard in `index.ts` rejects `/api/admin/*` before routing.
  */
 import { spawn } from 'node:child_process';
+import path from 'node:path';
 import { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
 
@@ -46,8 +47,10 @@ export interface AdminRouterOptions {
   restartProcess?: () => void;
   doctorProbe?: DoctorProbe;
   skipDoctorNetwork?: boolean;
-    /** Loopback health probe override (tests inject deterministic lamp values). */
-    statusProbe?: (url: string) => Promise<number | null>;
+  /** Loopback health probe override (tests inject deterministic lamp values). */
+  statusProbe?: (url: string) => Promise<number | null>;
+  /** Opens the native folder picker for workspace roots. */
+  pickWorkspaceDirectory?: () => Promise<string | null>;
   logger?: Logger;
   now?: () => number;
 }
@@ -126,6 +129,55 @@ function todayStart(now: number): number {
   const date = new Date(now);
   date.setHours(0, 0, 0, 0);
   return date.getTime();
+}
+
+function pickWorkspaceDirectory(): Promise<string | null> {
+  if (process.platform !== 'win32') {
+    return Promise.reject(new Error('The native workspace folder picker is only available on Windows'));
+  }
+
+  const script = [
+    "$ErrorActionPreference = 'Stop'",
+    '[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)',
+    'Add-Type -AssemblyName System.Windows.Forms',
+    '$dialog = New-Object System.Windows.Forms.FolderBrowserDialog',
+    "$dialog.Description = '请选择要加入白名单的工作区目录'",
+    '$dialog.ShowNewFolderButton = $false',
+    'try {',
+    '  if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {',
+    '    [Console]::Out.WriteLine($dialog.SelectedPath)',
+    '  }',
+    '} finally { $dialog.Dispose() }',
+  ].join('\r\n');
+  const executable = path.join(
+    process.env.SystemRoot ?? 'C:\\Windows',
+    'System32',
+    'WindowsPowerShell',
+    'v1.0',
+    'powershell.exe',
+  );
+  const encodedScript = Buffer.from(script, 'utf16le').toString('base64');
+
+  return new Promise((resolve, reject) => {
+    const child = spawn(
+      executable,
+      ['-NoLogo', '-NoProfile', '-NonInteractive', '-STA', '-EncodedCommand', encodedScript],
+      { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    const stdout: Buffer[] = [];
+    const stderr: Buffer[] = [];
+    child.stdout.on('data', (chunk: Buffer) => stdout.push(chunk));
+    child.stderr.on('data', (chunk: Buffer) => stderr.push(chunk));
+    child.once('error', reject);
+    child.once('close', (code) => {
+      if (code !== 0) {
+        const detail = Buffer.concat(stderr).toString('utf8').trim();
+        reject(new Error(detail || `Folder picker exited with code ${String(code)}`));
+        return;
+      }
+      resolve(Buffer.concat(stdout).toString('utf8').trim() || null);
+    });
+  });
 }
 
 /** Bounded loopback health probe used by the console status lamps. */
@@ -300,6 +352,18 @@ export function createAdminRouter(options: AdminRouterOptions): Router {
       },
     });
   });
+
+  router.post(
+    '/workspace/pick',
+    asyncHandler(async (_req, res) => {
+      if (!options.pickWorkspaceDirectory && process.platform !== 'win32') {
+        sendError(res, 501, 'picker_unavailable', 'The native workspace folder picker is only available on Windows');
+        return;
+      }
+      const selectedPath = await (options.pickWorkspaceDirectory ?? pickWorkspaceDirectory)();
+      res.status(200).json({ path: selectedPath });
+    }),
+  );
 
   router.put(
     '/config/security',

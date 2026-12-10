@@ -77,6 +77,8 @@ export interface AppDependencies {
   skipDoctorNetwork?: boolean;
   /** Console status-lamp probe override (tests inject deterministic values). */
   statusProbe?: (url: string) => Promise<number | null>;
+  /** Native folder picker override (tests inject a deterministic result). */
+  pickWorkspaceDirectory?: () => Promise<string | null>;
   restartProcess?: () => void;
   logger?: Logger;
   env?: HubEnv;
@@ -342,7 +344,8 @@ export function createAdminApp(deps: AppDependencies = {}): Express {
       reviewService: resolved.reviewService,
       ...(deps.doctorProbe ? { doctorProbe: deps.doctorProbe } : {}),
       ...(deps.skipDoctorNetwork !== undefined ? { skipDoctorNetwork: deps.skipDoctorNetwork } : {}),
-            ...(deps.statusProbe ? { statusProbe: deps.statusProbe } : {}),
+      ...(deps.statusProbe ? { statusProbe: deps.statusProbe } : {}),
+      ...(deps.pickWorkspaceDirectory ? { pickWorkspaceDirectory: deps.pickWorkspaceDirectory } : {}),
       ...(deps.restartProcess ? { restartProcess: deps.restartProcess } : {}),
       logger: resolved.logger,
       ...(deps.now ? { now: deps.now } : {}),

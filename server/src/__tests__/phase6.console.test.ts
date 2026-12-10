@@ -60,7 +60,11 @@ function createTestEnv(rootDir: string) {
   });
 }
 
-function buildHub(options: { root: string; config?: Partial<HubConfig> }) {
+function buildHub(options: {
+  root: string;
+  config?: Partial<HubConfig>;
+  pickWorkspaceDirectory?: () => Promise<string | null>;
+}) {
   const env = createTestEnv(options.root);
   const db = new HubDatabase({ dbPath: env.dbPath });
   disposables.push(() => db.close());
@@ -98,13 +102,17 @@ function buildHub(options: { root: string; config?: Partial<HubConfig> }) {
     reviewService,
     logger: silentLogger,
     skipDoctorNetwork: true,
-        // Deterministic lamps: gateway answers 200, admin is down.
-        statusProbe: async (url: string) => (url.includes(':3333') ? 200 : null),
+    // Deterministic lamps: gateway answers 200, admin is down.
+    statusProbe: async (url: string) => (url.includes(':3333') ? 200 : null),
+    ...(options.pickWorkspaceDirectory
+      ? { pickWorkspaceDirectory: options.pickWorkspaceDirectory }
+      : {}),
   };
 
   return {
     env,
     configStore,
+    auditService,
     toolRegistry,
     gateway: createGatewayApp(deps),
     admin: createAdminApp(deps),
@@ -169,6 +177,39 @@ describe('Phase 6 — console admin API surface', () => {
 
     const status = await request(hub.admin).get('/api/admin/status').expect(200);
     expect(status.body.effectiveCodingMode).toBe('direct');
+  });
+
+  it('opens the workspace picker on the admin API only and returns its selection', async () => {
+    const selectedPath = 'D:\\Projects\\示例项目';
+    const hub = buildHub({
+      root: makeTempDir('workspace-picker'),
+      pickWorkspaceDirectory: async () => selectedPath,
+    });
+
+    const picked = await request(hub.admin).post('/api/admin/workspace/pick').send({}).expect(200);
+    expect(picked.body).toEqual({ path: selectedPath });
+    await request(hub.gateway).post('/api/admin/workspace/pick').send({}).expect(404);
+
+    const cancelledHub = buildHub({
+      root: makeTempDir('workspace-picker-cancel'),
+      pickWorkspaceDirectory: async () => null,
+    });
+    const cancelled = await request(cancelledHub.admin)
+      .post('/api/admin/workspace/pick')
+      .send({})
+      .expect(200);
+    expect(cancelled.body).toEqual({ path: null });
+  });
+
+  it('does not expose destructive audit-log deletion and preserves database history', async () => {
+    const hub = buildHub({ root: makeTempDir('preserve-logs') });
+    hub.auditService.record({ event: 'test.entry', ok: true });
+
+    await request(hub.admin).delete('/api/admin/logs').expect(404);
+    const history = await request(hub.admin).get('/api/admin/logs').expect(200);
+
+    expect(history.body.entries).toHaveLength(1);
+    expect(history.body.entries[0].event).toBe('test.entry');
   });
 
   it('keeps the gateway blind to every console endpoint', async () => {

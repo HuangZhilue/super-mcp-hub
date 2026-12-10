@@ -450,6 +450,12 @@ export const api = {
 
   logsStreamUrl: () => '/api/admin/logs/stream',
 
+  pickWorkspaceDirectory: () =>
+    request<{ path: string | null }>('/api/admin/workspace/pick', {
+      method: 'POST',
+      body: '{}',
+    }),
+
   revokeAll: (clearDcrClients: boolean) =>
     request<{
       revokedTokens: number;

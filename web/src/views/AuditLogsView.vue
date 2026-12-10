@@ -2,17 +2,22 @@
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue';
 import {
   Activity,
+  Braces,
   ChevronDown,
   ChevronRight,
+  CircleAlert,
+  FileText,
   Pause,
   Play,
   Radio,
   RefreshCw,
   Search,
   TriangleAlert,
+  Trash2,
 } from 'lucide-vue-next';
 
 import { api, describeError, type AuditLogEntry } from '@/api/client';
+import ConfirmDialog from '@/components/ConfirmDialog.vue';
 import StatusIcon from '@/components/StatusIcon.vue';
 import { pushToast } from '@/composables/useHub';
 
@@ -28,9 +33,16 @@ const query = ref('');
 const onlyFailures = ref(false);
 const expanded = ref<Set<string>>(new Set());
 const droppedWhilePaused = ref(0);
+const clearOpen = ref(false);
+const highlightAuditText = shallowRef<
+  typeof import('@/utils/audit-highlight').highlightAuditText | null
+>(null);
 
 const buffer = shallowRef<AuditLogEntry[]>([]);
 let source: EventSource | null = null;
+let highlighterPromise: Promise<typeof import('@/utils/audit-highlight')> | null = null;
+const highlightedBlocks = new Map<string, import('@/utils/audit-highlight').AuditCodeLine[]>();
+const MAX_HIGHLIGHT_CACHE = 64;
 
 function entryKey(entry: AuditLogEntry): string {
   return entry.id !== undefined ? `id:${entry.id}` : `ts:${entry.ts}:${entry.toolName ?? ''}:${entry.event}`;
@@ -109,8 +121,78 @@ function togglePause(): void {
 
 function toggleExpand(key: string): void {
   const next = new Set(expanded.value);
-  next.has(key) ? next.delete(key) : next.add(key);
+  if (next.has(key)) {
+    next.delete(key);
+  } else {
+    next.add(key);
+    void loadHighlighter();
+  }
   expanded.value = next;
+}
+
+function loadHighlighter(): Promise<void> {
+  highlighterPromise ??= import('@/utils/audit-highlight');
+  return highlighterPromise.then(
+    (module) => {
+      highlightAuditText.value = module.highlightAuditText;
+      highlightedBlocks.clear();
+    },
+    (err: unknown) => {
+      highlighterPromise = null;
+      pushToast('warn', `代码高亮加载失败：${describeError(err)}`);
+    },
+  );
+}
+
+function escapeHtml(value: string): string {
+  return value.replace(/[&<>"']/g, (character) => {
+    const entities: Record<string, string> = {
+      '&': '&amp;',
+      '<': '&lt;',
+      '>': '&gt;',
+      '"': '&quot;',
+      "'": '&#x27;',
+    };
+    return entities[character]!;
+  });
+}
+
+function codeLines(
+  raw: string,
+  format: 'text' | 'json',
+): import('@/utils/audit-highlight').AuditCodeLine[] {
+  const key = `${format}:${raw}`;
+  const cached = highlightedBlocks.get(key);
+  if (cached) return cached;
+
+  const lines = highlightAuditText.value
+    ? highlightAuditText.value(raw, format === 'json')
+    : (() => {
+        let plain = raw;
+        if (format === 'json') {
+          try {
+            plain = JSON.stringify(JSON.parse(raw), null, 2);
+          } catch {
+            plain = raw;
+          }
+        }
+        const sourceLines = plain.split(/\r?\n/);
+        const numbered = format === 'text' && sourceLines.some((line) => /^\s*\d+\|/.test(line));
+        return sourceLines.map((line, index) => {
+          const numberMatch = format === 'text' ? line.match(/^\s*(\d+)\|(.*)$/) : null;
+          return {
+            number: numberMatch ? numberMatch[1]! : numbered ? '' : String(index + 1),
+            html: escapeHtml(numberMatch ? (numberMatch[2] ?? '').replace(/^ /, '') : line),
+          };
+        });
+      })();
+
+  if (highlightedBlocks.size >= MAX_HIGHLIGHT_CACHE) {
+    const oldest = highlightedBlocks.keys().next().value;
+    if (oldest !== undefined) highlightedBlocks.delete(oldest);
+  }
+  highlightedBlocks.set(key, lines);
+  return lines;
 }
 
 const filtered = computed(() => {
@@ -127,20 +209,32 @@ const filtered = computed(() => {
 const failureCount = computed(() => entries.value.filter((entry) => !entry.ok).length);
 
 const levelTone = (level: string): string =>
-  level === 'error' ? 'text-bad' : level === 'warn' ? 'text-warn' : level === 'debug' ? 'text-ink-500' : 'text-ink-300';
+  level === 'error'
+    ? 'text-bad'
+    : level === 'warn'
+      ? 'text-warn'
+      : level === 'debug'
+        ? 'text-ink-400'
+        : 'text-accent';
+
+function durationTone(durationMs: number | null): string {
+  if (durationMs === null) return 'audit-duration-unavailable';
+  if (durationMs <= 50) return 'audit-duration-good';
+  if (durationMs <= 150) return 'audit-duration-warning';
+  return 'audit-duration-bad';
+}
 
 function formatTime(ts: number): string {
   const date = new Date(ts);
   return `${date.toLocaleTimeString('zh-CN', { hour12: false })}.${String(date.getMilliseconds()).padStart(3, '0')}`;
 }
 
-function prettyJson(raw: string | null): string {
-  if (!raw) return '—';
-  try {
-    return JSON.stringify(JSON.parse(raw), null, 2);
-  } catch {
-    return raw;
-  }
+function clearDisplayedLogs(): void {
+  const visibleKeys = new Set(filtered.value.map(entryKey));
+  entries.value = entries.value.filter((entry) => !visibleKeys.has(entryKey(entry)));
+  expanded.value = new Set([...expanded.value].filter((key) => !visibleKeys.has(key)));
+  clearOpen.value = false;
+  pushToast('ok', `已从当前页面移除 ${visibleKeys.size} 条日志；数据库记录未改动`);
 }
 
 onMounted(async () => {
@@ -154,7 +248,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="space-y-3">
+  <div class="min-w-0 space-y-3">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div>
         <h1 class="text-base font-semibold tracking-tight">实时审计日志</h1>
@@ -176,6 +270,13 @@ onBeforeUnmount(() => {
           <RefreshCw :size="13" :class="loading ? 'animate-spin' : ''" />
           重载历史
         </button>
+        <button
+          class="btn"
+          :disabled="loading || filtered.length === 0"
+          @click="clearOpen = true"
+        >
+          <Trash2 :size="13" />清理当前显示
+        </button>
       </div>
     </div>
 
@@ -184,8 +285,8 @@ onBeforeUnmount(() => {
     </p>
 
     <div class="panel overflow-hidden">
-      <div class="flex flex-wrap items-center gap-2 border-b border-ink-700 px-3 py-2">
-        <div class="relative min-w-[14rem] flex-1">
+      <div class="flex min-w-0 flex-wrap items-center gap-2 border-b border-ink-700 px-3 py-2">
+        <div class="relative min-w-0 flex-1 basis-48">
           <Search :size="13" class="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 text-ink-500" />
           <input
             v-model="query"
@@ -197,7 +298,7 @@ onBeforeUnmount(() => {
           <input v-model="onlyFailures" type="checkbox" class="accent-bad" />
           仅失败
         </label>
-        <span class="ml-auto flex items-center gap-3 text-2xs text-ink-400">
+        <span class="ml-auto flex flex-wrap items-center gap-x-3 gap-y-1 text-2xs text-ink-400">
           <span class="inline-flex items-center gap-1">
             <Activity :size="11" class="text-accent" />{{ filtered.length }} 条显示
           </span>
@@ -210,55 +311,104 @@ onBeforeUnmount(() => {
 
       <div class="max-h-[calc(100vh-19rem)] overflow-auto">
         <ul v-if="filtered.length" class="divide-y divide-ink-800">
-          <li v-for="entry in filtered" :key="entryKey(entry)" class="text-2xs">
+          <li v-for="entry in filtered" :key="entryKey(entry)" class="audit-item text-2xs">
             <button
-              class="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-ink-800/60"
+              class="audit-row group w-full px-3 py-2 text-left transition-colors hover:bg-ink-800/70"
+              :class="entry.ok ? 'audit-row-ok' : 'audit-row-fail'"
+              :aria-expanded="expanded.has(entryKey(entry))"
+              :aria-label="`${entry.ok ? '成功' : '失败'} 事件 ${entry.id ?? '未知'} ${formatTime(entry.ts)}，Profile ${entry.profile ?? '未知'}，Client ${entry.clientId ?? '未知'}，${entry.event} ${entry.toolName ?? ''}`"
               @click="toggleExpand(entryKey(entry))"
             >
               <component
                 :is="expanded.has(entryKey(entry)) ? ChevronDown : ChevronRight"
                 :size="12"
-                class="shrink-0 text-ink-500"
+                class="audit-expand text-ink-500 transition-colors group-hover:text-ink-200"
               />
-              <StatusIcon :status="entry.ok ? 'pass' : 'fail'" :size="11" class="shrink-0" />
-              <span class="mono shrink-0 tabular-nums text-ink-500">{{ formatTime(entry.ts) }}</span>
-              <span class="shrink-0 font-medium" :class="levelTone(entry.level)">
+              <span
+                class="audit-status inline-flex"
+                :class="entry.ok ? 'audit-status-ok' : 'audit-status-fail'"
+                :title="entry.ok ? '成功' : '失败'"
+                :aria-label="entry.ok ? '成功' : '失败'"
+              >
+                <StatusIcon :status="entry.ok ? 'pass' : 'fail'" :size="11" />
+              </span>
+              <span class="audit-id mono tabular-nums text-accent" :title="`事件 ID：${entry.id ?? '未知'}`">
+                {{ entry.id ?? '—' }}
+              </span>
+              <time class="audit-time mono tabular-nums text-ink-100">
+                {{ formatTime(entry.ts) }}
+              </time>
+              <span class="audit-profile mono truncate text-ink-300" :title="`Profile：${entry.profile ?? '—'}`">
+                {{ entry.profile ?? '—' }}
+              </span>
+              <span class="audit-client mono truncate text-ink-300" :title="entry.clientId ?? 'Client 未知'">
+                {{ entry.clientId ?? '—' }}
+              </span>
+              <span class="audit-level mono font-medium" :class="levelTone(entry.level)">
                 {{ entry.level.toUpperCase() }}
               </span>
-              <span class="mono shrink-0 text-ink-400">{{ entry.event }}</span>
-              <span class="truncate text-ink-100">{{ entry.toolName ?? '—' }}</span>
-              <span v-if="entry.serverId" class="badge badge-idle shrink-0">{{ entry.serverId }}</span>
-              <span
-                v-if="entry.durationMs !== null"
-                class="ml-auto shrink-0 tabular-nums text-ink-500"
-              >
-                {{ entry.durationMs }}ms
+              <span class="audit-event mono truncate text-ink-100" :title="entry.event">{{ entry.event }}</span>
+              <span class="audit-tool min-w-0 truncate font-medium text-ink-100" :title="entry.toolName ?? '—'">
+                {{ entry.toolName ?? '—' }}
               </span>
-              <span v-else class="ml-auto shrink-0" />
-              <span class="mono shrink-0 text-ink-600">{{ entry.ip ?? '' }}</span>
+              <span
+                v-if="entry.serverId"
+                class="audit-server badge badge-idle max-w-36 truncate"
+                :title="entry.serverId"
+              >
+                {{ entry.serverId }}
+              </span>
+              <span
+                class="audit-duration mono tabular-nums"
+                :class="durationTone(entry.durationMs)"
+                :title="entry.durationMs === null ? '耗时不可用' : `耗时 ${entry.durationMs}ms（≤50ms 绿色，≤150ms 黄色，>150ms 红色）`"
+              >
+                {{ entry.durationMs === null ? '—' : `${entry.durationMs}ms` }}
+              </span>
+              <span v-if="entry.ip" class="audit-ip mono text-sky-300" :title="`来源 IP：${entry.ip}`">
+                {{ entry.ip }}
+              </span>
             </button>
 
             <div
               v-if="expanded.has(entryKey(entry))"
-              class="space-y-2 border-t border-ink-800 bg-ink-900/60 px-4 py-2"
+              class="audit-details border-t border-ink-700 bg-ink-900/70 p-3 sm:p-4"
             >
-              <div v-if="entry.resultSummary">
-                <p class="label">结果摘要</p>
-                <pre class="mono whitespace-pre-wrap break-words rounded bg-ink-950 px-2 py-1.5 text-2xs text-ink-200">{{ entry.resultSummary }}</pre>
+              <div v-if="entry.resultSummary" class="audit-detail-card audit-summary">
+                <h3 class="audit-detail-title">
+                  <FileText :size="13" class="text-accent" />
+                  结果摘要
+                </h3>
+                <pre class="audit-code mono"><span
+                  v-for="(line, index) in codeLines(entry.resultSummary, 'text')"
+                  :key="index"
+                  class="audit-code-line"
+                ><span class="audit-line-number">{{ line.number }}</span><code v-html="line.html" /></span></pre>
               </div>
-              <div v-if="entry.error">
-                <p class="label text-bad">错误</p>
-                <pre class="mono whitespace-pre-wrap break-words rounded border border-bad/30 bg-bad/10 px-2 py-1.5 text-2xs text-bad">{{ entry.error }}</pre>
+              <div v-if="entry.error" class="audit-detail-card audit-error">
+                <h3 class="audit-detail-title text-bad">
+                  <CircleAlert :size="13" />
+                  错误信息
+                </h3>
+                <pre class="audit-code audit-error-code mono"><span
+                  v-for="(line, index) in codeLines(entry.error, 'text')"
+                  :key="index"
+                  class="audit-code-line"
+                ><span class="audit-line-number">{{ line.number }}</span><code v-html="line.html" /></span></pre>
               </div>
-              <div>
-                <p class="label">脱敏参数</p>
-                <pre class="mono max-h-56 overflow-auto whitespace-pre-wrap break-words rounded bg-ink-950 px-2 py-1.5 text-2xs text-ink-300">{{ prettyJson(entry.argsRedacted) }}</pre>
+              <div v-if="entry.argsRedacted" class="audit-detail-card audit-arguments">
+                <h3 class="audit-detail-title">
+                  <Braces :size="13" class="text-violet" />
+                  脱敏参数
+                </h3>
+                <pre class="audit-code audit-json mono"><span
+                  v-for="(line, index) in codeLines(entry.argsRedacted, 'json')"
+                  :key="index"
+                  class="audit-code-line"
+                ><span class="audit-line-number">{{ line.number }}</span><code v-html="line.html" /></span></pre>
               </div>
-              <dl class="grid grid-cols-2 gap-x-4 gap-y-0.5 text-2xs text-ink-400 sm:grid-cols-4">
-                <div><dt class="inline text-ink-500">profile: </dt><dd class="mono inline">{{ entry.profile ?? '—' }}</dd></div>
-                <div><dt class="inline text-ink-500">client: </dt><dd class="mono inline">{{ entry.clientId ?? '—' }}</dd></div>
-                <div><dt class="inline text-ink-500">ip: </dt><dd class="mono inline">{{ entry.ip ?? '—' }}</dd></div>
-                <div><dt class="inline text-ink-500">id: </dt><dd class="mono inline">{{ entry.id ?? '—' }}</dd></div>
+              <dl v-if="entry.serverId" class="audit-metadata">
+                <div v-if="entry.serverId"><dt>MCP 服务</dt><dd class="mono" :title="entry.serverId">{{ entry.serverId }}</dd></div>
               </dl>
             </div>
           </li>
@@ -269,4 +419,354 @@ onBeforeUnmount(() => {
       </div>
     </div>
   </div>
+  <ConfirmDialog
+    :open="clearOpen"
+    title="清理当前显示的日志"
+    description="只会从当前页面移除符合筛选条件的日志，不会删除数据库记录或清空实时流/暂停缓冲。之后可以通过“重载历史”再次查看。"
+    confirm-label="清理当前显示"
+    :danger="false"
+    @close="clearOpen = false"
+    @confirm="clearDisplayedLogs"
+  />
 </template>
+
+<style scoped>
+.audit-item {
+  border-left: 2px solid transparent;
+}
+
+.audit-row {
+  display: grid;
+  grid-template-columns: 1rem 1rem minmax(2.5rem, auto) minmax(7.5rem, auto) minmax(3.5rem, max-content) minmax(6rem, 11rem) auto auto minmax(8rem, 1.5fr) auto auto auto;
+  align-items: center;
+  column-gap: 0.6rem;
+}
+
+.audit-row-ok {
+  border-left-color: transparent;
+}
+
+.audit-row-fail {
+  background: rgb(248 81 73 / 0.035);
+}
+
+.audit-status {
+  justify-self: start;
+  grid-column: 2;
+}
+
+.audit-status-ok {
+  color: #3fb950;
+}
+
+.audit-status-fail {
+  color: #ff7b72;
+}
+
+.audit-expand {
+  grid-column: 1;
+}
+
+.audit-id {
+  grid-column: 3;
+  font-weight: 600;
+}
+
+.audit-time,
+.audit-level,
+.audit-event,
+.audit-duration,
+.audit-ip {
+  white-space: nowrap;
+}
+
+.audit-time {
+  grid-column: 4;
+}
+
+.audit-profile {
+  grid-column: 5;
+}
+
+.audit-client {
+  grid-column: 6;
+  min-width: 0;
+  max-width: 11rem;
+}
+
+.audit-level {
+  grid-column: 7;
+}
+
+.audit-event {
+  grid-column: 8;
+}
+
+.audit-tool {
+  grid-column: 9;
+}
+
+.audit-server {
+  grid-column: 10;
+}
+
+.audit-duration {
+  grid-column: 11;
+}
+
+.audit-ip {
+  grid-column: 12;
+}
+
+.audit-time,
+.audit-duration,
+.audit-ip {
+  font-weight: 600;
+}
+
+.audit-event {
+  justify-self: start;
+}
+
+.audit-duration {
+  text-align: right;
+}
+
+.audit-duration-good {
+  color: #3fb950;
+}
+
+.audit-duration-warning {
+  color: #d29922;
+}
+
+.audit-duration-bad {
+  color: #ff7b72;
+}
+
+.audit-duration-unavailable {
+  color: #6e7681;
+}
+
+.audit-ip {
+  letter-spacing: 0.015em;
+}
+
+.audit-tool {
+  font-size: 0.75rem;
+}
+
+.audit-details {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.75rem;
+}
+
+.audit-detail-card {
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid #21262d;
+  border-radius: 0.5rem;
+  background: #0d1117;
+}
+
+.audit-error,
+.audit-metadata {
+  grid-column: 1 / -1;
+}
+
+.audit-error {
+  border-color: rgb(248 81 73 / 0.3);
+  background: rgb(248 81 73 / 0.055);
+}
+
+.audit-detail-title {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.6rem 0.75rem;
+  border-bottom: 1px solid #21262d;
+  color: #b1bac4;
+  font-size: 0.6875rem;
+  font-weight: 600;
+  letter-spacing: 0.025em;
+}
+
+.audit-code {
+  display: block;
+  max-height: 18rem;
+  overflow: auto;
+  margin: 0;
+  padding: 0.5rem 0;
+  background: #0d1117;
+  font-size: 0.6875rem;
+  line-height: 1.7;
+}
+
+.audit-json {
+  max-height: 15rem;
+}
+
+.audit-error-code {
+  color: #ff7b72;
+}
+
+.audit-code-line {
+  display: grid;
+  grid-template-columns: 3rem minmax(0, 1fr);
+  gap: 0.75rem;
+  min-height: 1.7em;
+  padding-right: 0.75rem;
+}
+
+.audit-line-number {
+  padding-right: 0.75rem;
+  border-right: 1px solid #30363d;
+  color: #6e7681;
+  text-align: right;
+  user-select: none;
+}
+
+.audit-code-line code {
+  min-width: 0;
+  color: #c9d1d9;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.audit-metadata {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr));
+  gap: 0.5rem;
+  margin: 0;
+}
+
+.audit-metadata > div {
+  min-width: 0;
+  padding: 0.6rem 0.75rem;
+  border: 1px solid #21262d;
+  border-radius: 0.5rem;
+  background: #11161d;
+}
+
+.audit-metadata dt {
+  margin-bottom: 0.25rem;
+  color: #6e7681;
+  font-size: 0.625rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.audit-metadata dd {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  color: #b1bac4;
+  font-size: 0.6875rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 1100px) {
+  .audit-row {
+    grid-template-columns: 1rem 1rem minmax(2rem, auto) minmax(7rem, auto) minmax(3rem, max-content) minmax(5rem, 0.75fr) auto auto minmax(6rem, 1.25fr) 0 auto 0;
+    column-gap: 0.5rem;
+  }
+
+  .audit-server,
+  .audit-ip {
+    display: none;
+  }
+}
+
+@media (max-width: 800px) {
+  .audit-row {
+    grid-template-columns: 1rem 1rem minmax(3.5rem, auto) minmax(0, 1fr) auto auto;
+    column-gap: 0.45rem;
+    row-gap: 0.15rem;
+  }
+
+  .audit-event,
+  .audit-server,
+  .audit-ip {
+    display: none;
+  }
+
+  .audit-expand,
+  .audit-status {
+    grid-row: 1 / span 2;
+  }
+
+  .audit-id {
+    grid-row: 1;
+  }
+
+  .audit-time {
+    grid-row: 1;
+  }
+
+  .audit-profile {
+    grid-column: 3;
+    grid-row: 2;
+  }
+
+  .audit-client {
+    grid-column: 4;
+    grid-row: 2;
+    max-width: none;
+  }
+
+  .audit-level {
+    grid-column: 5;
+    grid-row: 1;
+  }
+
+  .audit-tool {
+    grid-column: 5 / 7;
+    grid-row: 2;
+    justify-self: end;
+    max-width: 100%;
+  }
+
+  .audit-duration {
+    grid-column: 6;
+    grid-row: 1;
+  }
+}
+
+@media (max-width: 560px) {
+  .audit-row {
+    grid-template-columns: 0.9rem 0.9rem minmax(3.25rem, auto) minmax(0, 1fr) auto auto;
+    column-gap: 0.35rem;
+    row-gap: 0.1rem;
+    padding-block: 0.4rem;
+  }
+
+  .audit-time {
+    font-size: 0.625rem;
+  }
+
+  .audit-level {
+    padding-inline: 0.35rem;
+  }
+
+  .audit-duration {
+    font-size: 0.625rem;
+  }
+
+  .audit-details {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .audit-metadata {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .audit-code {
+    max-height: 14rem;
+  }
+}
+</style>

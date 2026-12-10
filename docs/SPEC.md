@@ -65,7 +65,7 @@ super-mcp-hub/
 │       │   ├── doctor/
 │       │   │   └── doctor.service.ts  # 系统/端口隔离/公网 HTTPS/OAuth/工具/MCP 一键体检
 │       │   └── admin-api/
-│       │       └── admin.router.ts    # 仅挂 3334：全量管理 API + SSE 实时日志流
+│       │       └── admin.router.ts    # 仅挂 3334：全量管理 API + SSE 实时日志流 + Windows 文件夹选择
 │       └── __tests__/
 └── web/                               # Vue 3 + Vite 管理控制台 + 左右分栏 Diff 审阅器
     ├── package.json
@@ -77,8 +77,8 @@ super-mcp-hub/
         │   ├── DiscoveryView.vue      # 一键扫描本机 MCP/插件/Skills 与勾选导入
         │   ├── ToolsMatrixView.vue    # 内置/外部 MCP(单 Tool 粒度)/Skills 开关矩阵 + annotations 覆写
         │   ├── ProfilesView.vue       # 场景 Profile 管理 + Flat/Meta 切换 + CodingMode(直改/接力)切换
-        │   ├── SecurityView.vue       # 白名单目录、保护分支、命令黑名单、公网 Diff 审阅开关
-        │   ├── AuditLogsView.vue      # SSE 实时审计日志流
+        │   ├── SecurityView.vue       # 白名单目录（Windows 原生文件夹选择）、保护分支、命令黑名单、公网 Diff 审阅开关
+        │   ├── AuditLogsView.vue      # SSE 实时审计日志流与页面级筛选清理（不删除数据库）
         │   └── DiffReviewView.vue     # diff2html 左右分栏 Diff + 一键 Commit/Rollback
         └── App.vue
 ```
