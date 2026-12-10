@@ -10,7 +10,7 @@
    - `vscode-copilot.adapter.ts`：扫描 `%APPDATA%/Code/User/mcp.json`、`Code - Insiders`、`<ws>/.vscode/mcp.json`（顶层键 **`servers`**）；扫描 `~/.copilot/mcp-config.json`、`<ws>/.mcp.json`（顶层键 **`mcpServers`**）；识别 `${input:...}`/`${env:...}` 占位符；扫描 `.github/copilot-instructions.md`、`.github/instructions/*.instructions.md`、`.github/skills/`、`~/.copilot/skills/`。
    - `hermes.adapter.ts`：用 `yaml` 解析 `%LOCALAPPDATA%/hermes/config.yaml` 和 `~/.hermes/config.yaml` 的 **`mcp_servers`**；扫描对应 `skills/*/SKILL.md`。
    - `claude-cursor.adapter.ts`：扫描 Claude Desktop、Claude Code、Cursor 的 MCP 配置、Skills 与 `.cursor/rules/*.mdc`、`CLAUDE.md`。
-   - `custom.adapter.ts`：扫描用户自定义的 `customScanPaths`。
+   - `custom.adapter.ts`：扫描用户自定义的 `customScanPaths`；控制台可用 Windows 文件夹选择器添加自定义扫描目录，递归查找常见 MCP 配置、Skills 与 Markdown 文档，补充工具默认路径。
 3. `discovery.service.ts`：
    - 并行扫描、单项 JSON/YAML 损坏或无权限不崩溃（返回 `parseError`）、去重并比对现有配置标记 `alreadyImported`。
    - `importDiscoveredItems(items)`：支持导入时替换占位符环境变量，将选中项写入 `hub.config.json`（默认不自动启用暴露，需在开关矩阵手动勾选）。

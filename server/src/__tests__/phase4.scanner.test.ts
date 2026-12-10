@@ -199,7 +199,7 @@ function buildFixture(): Fixture {
       appDataDir: appData,
       localAppDataDir: localAppData,
       workspaceRoots: [workspace],
-      customScanPaths: { mcpConfigFiles: [], skillDirs: [] },
+      customScanPaths: { scanDirs: [], mcpConfigFiles: [], skillDirs: [] },
     },
   };
 }
@@ -382,12 +382,32 @@ describe('Phase 4 — Scanner adapters', () => {
 
     const result = await new CustomAdapter().scan({
       ...fixture.context,
-      customScanPaths: { mcpConfigFiles: [customConfig], skillDirs: [customSkillDir] },
+      customScanPaths: { scanDirs: [], mcpConfigFiles: [customConfig], skillDirs: [customSkillDir] },
     });
 
     expect(result.mcps.map((mcp) => mcp.serverId)).toEqual(['custom-srv']);
     expect(result.skills.map((skill) => skill.name)).toEqual(['Custom Skill']);
     expect(result.sources.find((source) => source.path === path.resolve(customConfig))?.status).toBe('parsed');
+  });
+
+  it('scans MCP configs and Skills under a user-selected directory', async () => {
+    const fixture = buildFixture();
+    const selectedDir = path.join(fixture.base, 'user-selected');
+    writeJson(path.join(selectedDir, 'nested', 'mcp.json'), {
+      servers: { 'relocated-vscode': { command: 'custom-command', args: [] } },
+    });
+    writeFile(
+      path.join(selectedDir, 'nested', 'skills', 'custom-skill', 'SKILL.md'),
+      ['---', 'name: Selected Folder Skill', '---', '# Skill'].join('\n'),
+    );
+
+    const result = await new CustomAdapter().scan({
+      ...fixture.context,
+      customScanPaths: { scanDirs: [selectedDir], mcpConfigFiles: [], skillDirs: [] },
+    });
+
+    expect(result.mcps.map((mcp) => mcp.serverId)).toEqual(['relocated-vscode']);
+    expect(result.skills.map((skill) => skill.name)).toContain('Selected Folder Skill');
   });
 });
 

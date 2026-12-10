@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, onMounted, ref } from 'vue';
 import {
   CircleCheck,
   Download,
+  FolderOpen,
   FolderTree,
   Info,
   Link2,
@@ -11,6 +12,7 @@ import {
   Sparkles,
   TriangleAlert,
   Upload,
+  X,
 } from 'lucide-vue-next';
 
 import {
@@ -70,6 +72,57 @@ const placeholders = ref<Record<string, string>>({});
 const allowUnresolved = ref(false);
 const overwrite = ref(false);
 const lastImport = ref<ImportResult | null>(null);
+const scanDirs = ref<string[]>([]);
+const loadingScanDirs = ref(true);
+const savingScanDirs = ref(false);
+const pickingScanDir = ref(false);
+const scanSettingsOpen = ref(false);
+
+async function loadScanDirs(): Promise<void> {
+  loadingScanDirs.value = true;
+  try {
+    const { config } = await api.getConfig();
+    scanDirs.value = [...(config.customScanPaths?.scanDirs ?? [])];
+  } catch (err) {
+    error.value = describeError(err);
+  } finally {
+    loadingScanDirs.value = false;
+  }
+}
+
+async function saveScanDirs(next: string[]): Promise<void> {
+  savingScanDirs.value = true;
+  try {
+    const { customScanPaths } = await api.updateScanDirectories(next);
+    scanDirs.value = [...(customScanPaths?.scanDirs ?? [])];
+    pushToast('ok', '自定义扫描文件夹已保存');
+  } catch (err) {
+    pushToast('bad', `保存扫描文件夹失败：${describeError(err)}`);
+  } finally {
+    savingScanDirs.value = false;
+  }
+}
+
+async function addScanDir(): Promise<void> {
+  pickingScanDir.value = true;
+  try {
+    const { path } = await api.pickScanDirectory();
+    if (!path) return;
+    if (scanDirs.value.includes(path)) {
+      pushToast('warn', '该文件夹已在扫描列表中。');
+      return;
+    }
+    await saveScanDirs([...scanDirs.value, path]);
+  } catch (err) {
+    pushToast('bad', `选择扫描文件夹失败：${describeError(err)}`);
+  } finally {
+    pickingScanDir.value = false;
+  }
+}
+
+async function removeScanDir(path: string): Promise<void> {
+  await saveScanDirs(scanDirs.value.filter((dir) => dir !== path));
+}
 
 const mcpsForTab = computed<DiscoveredMcp[]>(() => {
   const apps = TABS.find((tab) => tab.key === activeTab.value)?.apps ?? [];
@@ -214,6 +267,8 @@ async function runImport(): Promise<void> {
 
 const sourceStatusTone = (status: string): string =>
   status === 'parsed' ? 'text-ok' : status === 'missing' ? 'text-ink-500' : 'text-warn';
+
+onMounted(loadScanDirs);
 </script>
 
 <template>
@@ -222,11 +277,21 @@ const sourceStatusTone = (status: string): string =>
       <div>
         <h1 class="text-base font-semibold tracking-tight">本地资产扫描</h1>
         <p class="text-2xs text-ink-400">
-          严格只读扫描本机全局共享 (.agents) / Antigravity / VS Code / Copilot / Hermes / Claude / Cursor 的
-          MCP、插件内置 MCP、Skills 与规则文档，自动识别 Windows 软/硬链接去重并非破坏导入 —— 绝不修改原工具的任何配置文件。
+          严格只读扫描已检测到的工具路径与自定义文件夹中的 MCP、Skills 和规则文档；可添加非默认位置，不会修改原工具配置。
         </p>
       </div>
       <div class="flex items-center gap-2">
+        <button
+          class="btn"
+          :aria-expanded="scanSettingsOpen"
+          @click="scanSettingsOpen = !scanSettingsOpen"
+        >
+          <FolderOpen :size="13" />
+          配置扫描路径
+          <span class="rounded-full bg-ink-800 px-1.5 py-0.5 text-2xs tabular-nums text-ink-300">
+            {{ scanDirs.length }}
+          </span>
+        </button>
         <button class="btn" :disabled="scanning || importing" @click="runScan">
           <Radar :size="13" :class="scanning ? 'animate-spin' : ''" />
           {{ scanning ? '扫描中…' : '一键扫描' }}
@@ -245,6 +310,90 @@ const sourceStatusTone = (status: string): string =>
     <p v-if="error" class="rounded-md border border-bad/40 bg-bad/10 px-3 py-2 text-xs text-bad">
       {{ error }}
     </p>
+
+    <section v-if="scanSettingsOpen" class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">
+          <FolderTree :size="15" class="text-accent" />
+          自定义扫描文件夹
+        </h2>
+        <span class="badge badge-idle">{{ scanDirs.length }}</span>
+      </div>
+      <div class="space-y-2 px-4 py-3">
+        <p class="text-2xs leading-relaxed text-ink-400">
+          默认工具路径会继续扫描。若配置迁移到其他位置，可添加对应文件夹；系统会在其中查找常见 MCP 配置文件及 Skills/Markdown 文档。
+        </p>
+        <details class="rounded-md border border-ink-700 bg-ink-900 px-3 py-2">
+          <summary class="cursor-pointer text-2xs font-medium text-ink-200">
+            默认扫描路径在哪里？
+          </summary>
+          <ul class="mt-2 space-y-1.5 border-t border-ink-700 pt-2 text-2xs leading-relaxed text-ink-400">
+            <li>
+              <span class="font-medium text-ink-200">全局共享：</span>
+              <code class="mono">%USERPROFILE%\.agents\</code>（MCP、plugins、skills、rules）
+            </li>
+            <li>
+              <span class="font-medium text-ink-200">Antigravity：</span>
+              <code class="mono">%USERPROFILE%\.gemini\config\</code>、
+              <code class="mono">%USERPROFILE%\.gemini\antigravity\</code>；工作区
+              <code class="mono">.agents\</code>
+            </li>
+            <li>
+              <span class="font-medium text-ink-200">VS Code / Copilot：</span>
+              <code class="mono">%APPDATA%\Code\User\</code>、
+              <code class="mono">%APPDATA%\Code - Insiders\User\</code>、
+              <code class="mono">%USERPROFILE%\.copilot\</code>；工作区
+              <code class="mono">.vscode\</code>、<code class="mono">.mcp.json</code>、<code class="mono">.github\</code>
+            </li>
+            <li>
+              <span class="font-medium text-ink-200">Hermes：</span>
+              <code class="mono">%LOCALAPPDATA%\hermes\</code>、
+              <code class="mono">%USERPROFILE%\.hermes\</code>
+            </li>
+            <li>
+              <span class="font-medium text-ink-200">Claude / Cursor：</span>
+              <code class="mono">%APPDATA%\Claude\</code>、
+              <code class="mono">%USERPROFILE%\.claude.json</code>、
+              <code class="mono">%USERPROFILE%\.claude\</code>、
+              <code class="mono">%USERPROFILE%\.cursor\</code>；工作区
+              <code class="mono">.cursor\</code>、<code class="mono">CLAUDE.md</code>
+            </li>
+          </ul>
+          <p class="mt-2 text-2xs text-ink-500">
+            工作区路径指当前配置的 <span class="mono">workspaceRoots</span>。以上为默认检查位置；自定义列表用于补充其他位置。
+          </p>
+        </details>
+        <ul v-if="scanDirs.length" class="space-y-1">
+          <li
+            v-for="dir in scanDirs"
+            :key="dir"
+            class="flex min-w-0 items-center gap-2 rounded-md border border-ink-700 bg-ink-900 px-2 py-1.5"
+          >
+            <FolderTree :size="12" class="shrink-0 text-ink-500" />
+            <code class="mono min-w-0 flex-1 truncate text-2xs text-ink-200" :title="dir">{{ dir }}</code>
+            <button
+              class="shrink-0 rounded p-0.5 text-ink-500 hover:bg-ink-800 hover:text-bad"
+              title="移除扫描文件夹"
+              :disabled="savingScanDirs"
+              @click="removeScanDir(dir)"
+            >
+              <X :size="12" />
+            </button>
+          </li>
+        </ul>
+        <p v-else-if="!loadingScanDirs" class="text-2xs text-ink-500">
+          尚未添加自定义文件夹。
+        </p>
+        <button
+          class="btn"
+          :disabled="loadingScanDirs || savingScanDirs || pickingScanDir"
+          @click="addScanDir"
+        >
+          <FolderOpen :size="13" />
+          {{ pickingScanDir ? '正在选择文件夹…' : savingScanDirs ? '保存中…' : '浏览并添加文件夹' }}
+        </button>
+      </div>
+    </section>
 
     <!-- Result summary -->
     <div v-if="result" class="grid gap-3 sm:grid-cols-3">

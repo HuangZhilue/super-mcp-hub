@@ -14,6 +14,7 @@
     "git\\s+push\\s+.*--force"
   ],
   "customScanPaths": {
+    "scanDirs": [],
     "mcpConfigFiles": [],
     "skillDirs": []
   },

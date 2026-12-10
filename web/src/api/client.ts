@@ -136,7 +136,7 @@ export interface HubConfigPayload {
   workspaceRoots: string[];
   protectedBranches: string[];
   blockedCommandPatterns: string[];
-  customScanPaths: { mcpConfigFiles: string[]; skillDirs: string[] };
+  customScanPaths: { scanDirs?: string[]; mcpConfigFiles: string[]; skillDirs: string[] };
   profiles: Record<string, ProfileConfig>;
   externalMcps: Record<string, ExternalMcpConfig>;
   skills: Record<string, { path: string; enabled?: boolean; description?: string }>;
@@ -376,6 +376,12 @@ export const api = {
       body: json(workspaceRoots ? { workspaceRoots } : {}),
     }),
 
+  updateScanDirectories: (scanDirs: string[]) =>
+    request<{ customScanPaths: HubConfigPayload['customScanPaths'] }>('/api/admin/scan/paths', {
+      method: 'PUT',
+      body: json({ scanDirs }),
+    }),
+
   importItems: (payload: {
     mcps: DiscoveredMcp[];
     skills: DiscoveredSkill[];
@@ -453,7 +459,13 @@ export const api = {
   pickWorkspaceDirectory: () =>
     request<{ path: string | null }>('/api/admin/workspace/pick', {
       method: 'POST',
-      body: '{}',
+      body: json({ purpose: 'workspace' }),
+    }),
+
+  pickScanDirectory: () =>
+    request<{ path: string | null }>('/api/admin/workspace/pick', {
+      method: 'POST',
+      body: json({ purpose: 'scan' }),
     }),
 
   revokeAll: (clearDcrClients: boolean) =>

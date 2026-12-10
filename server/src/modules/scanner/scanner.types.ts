@@ -123,7 +123,7 @@ export interface ScannerContext {
   /** Directories to inspect for workspace-scoped assets (`.agents/`, `.vscode/`, ...). */
   workspaceRoots: string[];
   /** User-configured extra scan targets. */
-  customScanPaths: { mcpConfigFiles: string[]; skillDirs: string[] };
+  customScanPaths: { scanDirs: string[]; mcpConfigFiles: string[]; skillDirs: string[] };
 }
 
 /** One scanner adapter (one per source application). */
@@ -149,6 +149,6 @@ export function createScannerContext(overrides: Partial<ScannerContext> = {}): S
     localAppDataDir:
       overrides.localAppDataDir ?? process.env.LOCALAPPDATA ?? path.join(homeDir, 'AppData', 'Local'),
     workspaceRoots: overrides.workspaceRoots ?? [],
-    customScanPaths: overrides.customScanPaths ?? { mcpConfigFiles: [], skillDirs: [] },
+    customScanPaths: overrides.customScanPaths ?? { scanDirs: [], mcpConfigFiles: [], skillDirs: [] },
   };
 }

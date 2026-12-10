@@ -63,7 +63,7 @@ function createTestEnv(rootDir: string) {
 function buildHub(options: {
   root: string;
   config?: Partial<HubConfig>;
-  pickWorkspaceDirectory?: () => Promise<string | null>;
+  pickWorkspaceDirectory?: (purpose?: 'workspace' | 'scan') => Promise<string | null>;
 }) {
   const env = createTestEnv(options.root);
   const db = new HubDatabase({ dbPath: env.dbPath });
@@ -181,13 +181,23 @@ describe('Phase 6 — console admin API surface', () => {
 
   it('opens the workspace picker on the admin API only and returns its selection', async () => {
     const selectedPath = 'D:\\Projects\\示例项目';
+    const purposes: Array<'workspace' | 'scan' | undefined> = [];
     const hub = buildHub({
       root: makeTempDir('workspace-picker'),
-      pickWorkspaceDirectory: async () => selectedPath,
+      pickWorkspaceDirectory: async (purpose) => {
+        purposes.push(purpose);
+        return selectedPath;
+      },
     });
 
     const picked = await request(hub.admin).post('/api/admin/workspace/pick').send({}).expect(200);
     expect(picked.body).toEqual({ path: selectedPath });
+    const scanPicked = await request(hub.admin)
+      .post('/api/admin/workspace/pick')
+      .send({ purpose: 'scan' })
+      .expect(200);
+    expect(scanPicked.body).toEqual({ path: selectedPath });
+    expect(purposes).toEqual([undefined, 'scan']);
     await request(hub.gateway).post('/api/admin/workspace/pick').send({}).expect(404);
 
     const cancelledHub = buildHub({
@@ -199,6 +209,20 @@ describe('Phase 6 — console admin API surface', () => {
       .send({})
       .expect(200);
     expect(cancelled.body).toEqual({ path: null });
+  });
+
+  it('persists custom scan directories through the admin API only', async () => {
+    const hub = buildHub({ root: makeTempDir('custom-scan-paths') });
+    const response = await request(hub.admin)
+      .put('/api/admin/scan/paths')
+      .send({ scanDirs: ['D:\\AI\\Configs', 'D:\\AI\\Configs'] })
+      .expect(200);
+
+    expect(response.body.customScanPaths.scanDirs).toEqual(['D:\\AI\\Configs']);
+    const config = await request(hub.admin).get('/api/admin/config').expect(200);
+    expect(config.body.config.customScanPaths.scanDirs).toEqual(['D:\\AI\\Configs']);
+    await request(hub.gateway).put('/api/admin/scan/paths').send({ scanDirs: [] }).expect(404);
+    await request(hub.admin).put('/api/admin/scan/paths').send({ scanDirs: [3] }).expect(400);
   });
 
   it('does not expose destructive audit-log deletion and preserves database history', async () => {

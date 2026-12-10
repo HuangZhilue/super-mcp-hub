@@ -171,7 +171,7 @@ super-mcp-hub/
 - **VS Code & GitHub Copilot**：`%APPDATA%\Code\User\mcp.json`（含 Insiders）与 `<ws>\.vscode\mcp.json`（顶层键 **`servers`**）；`%USERPROFILE%\.copilot\mcp-config.json` 与 `<ws>\.mcp.json`（顶层键 **`mcpServers`**）；检测 `${input:...}`/`${env:...}` 占位符标红提醒；Skills/Rules：`.github/copilot-instructions.md`、`.github/instructions/*.instructions.md`、`.github/skills/`、`~/.copilot/skills/`。
 - **Hermes Agent**：`%LOCALAPPDATA%\hermes\config.yaml` 与 `~/.hermes/config.yaml`（YAML 顶层键 **`mcp_servers`**）；Skills：`%LOCALAPPDATA%\hermes\skills/` 与 `~/.hermes/skills/`。
 - **Claude / Cursor**：`%APPDATA%\Claude\claude_desktop_config.json`、`~/.claude.json`、`~/.cursor/mcp.json`、`<ws>/.cursor/mcp.json`、`<ws>/.cursor/rules/*.mdc`、`CLAUDE.md`、`~/.claude/skills/`。
-- **Custom**：用户自定义补充扫描路径。
+- **Custom**：用户可在控制台通过 Windows 文件夹选择器添加补充扫描目录；只读递归查找常见 MCP 配置文件与 Skills/Markdown 文档。旧版 `mcpConfigFiles` / `skillDirs` 路径继续兼容。
 
 ### 3.7 Diff 审阅服务与 `doctor` 体检 (`modules/review/`, `modules/doctor/`)
 - **Diff 审阅**：`fs_edit`（开启参数时）和 `git_diff` 生成 32 字节随机 Token 存入 `diff_reviews`（默认 30 分钟过期）。本地 `http://127.0.0.1:3334/#/review/<token>` 随时可用；仅当 `publicDiffReview: true` 时在 Gateway 3333 放行审阅页；若允许公网页点 Commit/Rollback，必须同时满足 `allowReviewActions: true` 且校验 `HUB_MASTER_PASSWORD`。
@@ -197,6 +197,7 @@ super-mcp-hub/
     "git\\s+push\\s+.*--force"
   ],
   "customScanPaths": {
+    "scanDirs": [],
     "mcpConfigFiles": [],
     "skillDirs": []
   },

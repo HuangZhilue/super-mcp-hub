@@ -97,6 +97,7 @@ export class DiscoveryService {
       ...base,
       workspaceRoots: [...new Set(workspaceRoots.map((root) => path.resolve(root)))],
       customScanPaths: {
+        scanDirs: [...config.customScanPaths.scanDirs],
         mcpConfigFiles: [...config.customScanPaths.mcpConfigFiles],
         skillDirs: [...config.customScanPaths.skillDirs],
       },

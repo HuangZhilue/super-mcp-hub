@@ -49,8 +49,8 @@ export interface AdminRouterOptions {
   skipDoctorNetwork?: boolean;
   /** Loopback health probe override (tests inject deterministic lamp values). */
   statusProbe?: (url: string) => Promise<number | null>;
-  /** Opens the native folder picker for workspace roots. */
-  pickWorkspaceDirectory?: () => Promise<string | null>;
+  /** Opens the native folder picker for workspace roots or custom scan directories. */
+  pickWorkspaceDirectory?: (purpose?: 'workspace' | 'scan') => Promise<string | null>;
   logger?: Logger;
   now?: () => number;
 }
@@ -84,6 +84,13 @@ const exposeModeSchemaBody = z.object({ exposeMode: exposeModeSchema });
 const scanSchema = z.object({
   workspaceRoots: z.array(z.string()).optional(),
 });
+
+const scanPathsSchema = z
+  .object({
+    scanDirs: z.array(z.string().min(1)).max(100),
+  })
+  .strict();
+const folderPickerSchema = z.object({ purpose: z.enum(['workspace', 'scan']).optional() }).strict();
 
 const importSchema = z.object({
   mcps: z.array(z.record(z.unknown())).default([]),
@@ -131,7 +138,7 @@ function todayStart(now: number): number {
   return date.getTime();
 }
 
-function pickWorkspaceDirectory(): Promise<string | null> {
+function pickWorkspaceDirectory(purpose: 'workspace' | 'scan' = 'workspace'): Promise<string | null> {
   if (process.platform !== 'win32') {
     return Promise.reject(new Error('The native workspace folder picker is only available on Windows'));
   }
@@ -140,14 +147,23 @@ function pickWorkspaceDirectory(): Promise<string | null> {
     "$ErrorActionPreference = 'Stop'",
     '[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)',
     'Add-Type -AssemblyName System.Windows.Forms',
+    'Add-Type -AssemblyName System.Drawing',
+    '$owner = New-Object System.Windows.Forms.Form',
+    '$owner.TopMost = $true',
+    '$owner.ShowInTaskbar = $false',
+    '$owner.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None',
+    '$owner.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen',
+    '$owner.Size = New-Object System.Drawing.Size(1, 1)',
+    '$owner.Opacity = 0',
+    '$owner.Show()',
     '$dialog = New-Object System.Windows.Forms.FolderBrowserDialog',
-    "$dialog.Description = '请选择要加入白名单的工作区目录'",
+    `$dialog.Description = '${purpose === 'scan' ? '请选择要加入扫描列表的文件夹' : '请选择要加入白名单的工作区目录'}'`,
     '$dialog.ShowNewFolderButton = $false',
     'try {',
-    '  if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {',
+    '  if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {',
     '    [Console]::Out.WriteLine($dialog.SelectedPath)',
     '  }',
-    '} finally { $dialog.Dispose() }',
+    '} finally { $dialog.Dispose(); $owner.Dispose() }',
   ].join('\r\n');
   const executable = path.join(
     process.env.SystemRoot ?? 'C:\\Windows',
@@ -360,8 +376,32 @@ export function createAdminRouter(options: AdminRouterOptions): Router {
         sendError(res, 501, 'picker_unavailable', 'The native workspace folder picker is only available on Windows');
         return;
       }
-      const selectedPath = await (options.pickWorkspaceDirectory ?? pickWorkspaceDirectory)();
+      const body = folderPickerSchema.safeParse(_req.body ?? {});
+      if (!body.success) {
+        sendError(res, 400, 'invalid_body', 'purpose must be "workspace" or "scan"');
+        return;
+      }
+      const selectedPath = await (options.pickWorkspaceDirectory ?? pickWorkspaceDirectory)(body.data.purpose);
       res.status(200).json({ path: selectedPath });
+    }),
+  );
+
+  router.put(
+    '/scan/paths',
+    asyncHandler(async (req, res) => {
+      const parsed = scanPathsSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        const issues = parsed.error.issues.map((i) => `${i.path.join('.') || 'root'}: ${i.message}`);
+        sendError(res, 400, 'invalid_body', issues.join('; '));
+        return;
+      }
+      const scanDirs = [...new Set(parsed.data.scanDirs.map((dir) => path.resolve(dir)))];
+      const next = await options.configStore.update((draft) => {
+        draft.customScanPaths.scanDirs = scanDirs;
+        return draft;
+      });
+      logger.info('custom scan directories updated', { count: scanDirs.length });
+      res.status(200).json({ customScanPaths: next.customScanPaths });
     }),
   );
 

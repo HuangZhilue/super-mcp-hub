@@ -80,11 +80,12 @@ export type ProfileConfig = z.infer<typeof profileSchema>;
 
 export const customScanPathsSchema = z
   .object({
+    scanDirs: z.array(z.string()).default([]),
     mcpConfigFiles: z.array(z.string()).default([]),
     skillDirs: z.array(z.string()).default([]),
   })
   .strict()
-  .default({ mcpConfigFiles: [], skillDirs: [] });
+  .default({ scanDirs: [], mcpConfigFiles: [], skillDirs: [] });
 
 export const hubConfigSchema = z
   .object({
@@ -169,7 +170,7 @@ export function createDefaultConfig(overrides: Partial<HubConfig> = {}): HubConf
     workspaceRoots: [],
     protectedBranches: ['main', 'master'],
     blockedCommandPatterns: [...DEFAULT_BLOCKED_COMMAND_PATTERNS],
-    customScanPaths: { mcpConfigFiles: [], skillDirs: [] },
+    customScanPaths: { scanDirs: [], mcpConfigFiles: [], skillDirs: [] },
     profiles: {
       coding: {
         label: '代码开发与测试',

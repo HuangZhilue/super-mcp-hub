@@ -7,8 +7,9 @@
  * either a skill container directory or a direct `SKILL.md`/rule file.
  */
 import path from 'node:path';
-import { scanMcpConfigFiles, type McpConfigFileSpec } from './adapter.util.js';
+import { dedupeMcps, scanMcpConfigFiles, type McpConfigFileSpec } from './adapter.util.js';
 import {
+  findFilesByNameRecursive,
   isDirectory,
   isFile,
   scanSkillTarget,
@@ -22,7 +23,7 @@ import type {
   ScannerAdapter,
   ScannerContext,
 } from '../scanner.types.js';
-import { dedupeMcps, dedupeSkills } from './adapter.util.js';
+import { dedupeSkills } from './adapter.util.js';
 
 const AUTO_CONTAINER_KEYS = [
   'mcpServers',
@@ -33,11 +34,21 @@ const AUTO_CONTAINER_KEYS = [
   'mcp',
 ] as const;
 
+const MCP_CONFIG_FILE_NAMES = [
+  'mcp_config.json',
+  'mcp.json',
+  '.mcp.json',
+  'mcp-config.json',
+  'config.yaml',
+  'config.yml',
+] as const;
+const CUSTOM_SCAN_DEPTH = 6;
+
 export class CustomAdapter implements ScannerAdapter {
   readonly sourceApp = 'custom' as const;
 
   async scan(context: ScannerContext): Promise<AdapterScanResult> {
-    const specs: McpConfigFileSpec[] = context.customScanPaths.mcpConfigFiles
+    const explicitSpecs: McpConfigFileSpec[] = context.customScanPaths.mcpConfigFiles
       .filter((filePath) => typeof filePath === 'string' && filePath.trim() !== '')
       .map((filePath) => ({
         sourceApp: this.sourceApp,
@@ -46,9 +57,38 @@ export class CustomAdapter implements ScannerAdapter {
         format: /\.ya?ml$/i.test(filePath) ? ('yaml' as const) : ('json' as const),
       }));
 
-    const { mcps, reports } = scanMcpConfigFiles(specs);
+    const directorySpecs = context.customScanPaths.scanDirs
+      .filter((dirPath) => typeof dirPath === 'string' && dirPath.trim() !== '')
+      .flatMap((dirPath) =>
+        findFilesByNameRecursive(path.resolve(dirPath), MCP_CONFIG_FILE_NAMES, CUSTOM_SCAN_DEPTH).map(
+          (filePath) => ({
+            sourceApp: this.sourceApp,
+            filePath,
+            containerKeys: AUTO_CONTAINER_KEYS,
+            format: /\.ya?ml$/i.test(filePath) ? ('yaml' as const) : ('json' as const),
+          }),
+        ),
+      );
+    const { mcps, reports } = scanMcpConfigFiles([...explicitSpecs, ...directorySpecs]);
     const skills: DiscoveredSkill[] = [];
     const sources: DiscoverySourceReport[] = [...reports];
+
+    for (const rawDir of context.customScanPaths.scanDirs) {
+      if (typeof rawDir !== 'string' || rawDir.trim() === '') continue;
+      const resolved = path.resolve(rawDir);
+      if (!isDirectory(resolved)) {
+        sources.push(sourceReport(this.sourceApp, resolved, 'missing', 0, 0, 'directory does not exist'));
+        continue;
+      }
+      const hits = scanSkillTarget({
+        sourceApp: this.sourceApp,
+        targetPath: resolved,
+        kind: 'skill',
+        asSkillDir: true,
+      });
+      skills.push(...hits);
+      if (hits.length > 0) sources.push(sourceReport(this.sourceApp, resolved, 'parsed', 0, hits.length));
+    }
 
     for (const rawDir of context.customScanPaths.skillDirs) {
       if (typeof rawDir !== 'string' || rawDir.trim() === '') continue;
