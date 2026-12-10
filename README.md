@@ -50,12 +50,12 @@ HUB_PUBLIC_URL=https://mcp.your-domain.com
 .\scripts\start-windows.ps1
 ```
 
-脚本会自动校验 Node 版本（`>= 22.13`）、检测并构建缺失的 `server/dist` 与 `web/dist`、启动双端口服务，并输出管理控制台地址：
+脚本会自动校验 Node 版本（`>= 22.13`），并在构建产物缺失或源文件比产物更新时重建 `server/dist` 与 `web/dist`，然后启动双端口服务并输出管理控制台地址：
 
 - **本机管理控制台（仅本机）**：`http://127.0.0.1:3334`
 - **本地 MCP 网关（供 FRP 映射）**：`http://127.0.0.1:3333`
 
-如需强制重新编译前端与后端后再启动：
+通常同步代码后直接运行脚本即可自动重建过期产物；如需无条件重新编译前端与后端：
 
 ```powershell
 .\scripts\start-windows.ps1 -Rebuild

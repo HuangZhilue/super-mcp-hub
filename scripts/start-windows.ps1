@@ -4,7 +4,7 @@
 
 .DESCRIPTION
   1. Verifies Node.js >= 22.13 (required for built-in node:sqlite and ESM runtime).
-  2. Checks dependencies (node_modules) and builds server/dist & web/dist if missing.
+  2. Checks dependencies (node_modules) and builds missing or stale server/dist & web/dist.
   3. Starts the dual-port service (Gateway on 127.0.0.1:3333 + Admin on 127.0.0.1:3334)
      and prints console URLs & quick operational tips.
 
@@ -45,6 +45,36 @@ function Read-DotEnvMap {
     $map[$k] = $v
   }
   return $map
+}
+
+function Test-SourceNewerThan {
+  param(
+    [string[]]$SourcePaths,
+    [string]$OutputPath
+  )
+
+  if (-not (Test-Path -LiteralPath $OutputPath -PathType Leaf)) {
+    return $true
+  }
+
+  $outputTime = (Get-Item -LiteralPath $OutputPath).LastWriteTimeUtc
+  foreach ($sourcePath in $SourcePaths) {
+    if (-not (Test-Path -LiteralPath $sourcePath)) { continue }
+    $sourceItem = Get-Item -LiteralPath $sourcePath
+    $sourceFiles = if ($sourceItem.PSIsContainer) {
+      Get-ChildItem -LiteralPath $sourcePath -File -Recurse
+    } else {
+      @($sourceItem)
+    }
+
+    foreach ($sourceFile in $sourceFiles) {
+      if ($sourceFile.LastWriteTimeUtc -gt $outputTime) {
+        return $true
+      }
+    }
+  }
+
+  return $false
 }
 
 # 1. Validate Node.js >= 22.13
@@ -98,13 +128,32 @@ try {
     }
   }
 
-  # 4. Build missing dist bundles (or when -Rebuild is passed)
+  # 4. Build missing or stale dist bundles (or when -Rebuild is passed)
   $serverDistEntry = Join-Path $RepoRoot 'server\dist\index.js'
   $webDistIndex = Join-Path $RepoRoot 'web\dist\index.html'
-  $needsBuild = $Rebuild -or (-not (Test-Path -LiteralPath $serverDistEntry)) -or (-not (Test-Path -LiteralPath $webDistIndex))
+  $serverBuildInputs = @(
+    (Join-Path $RepoRoot 'server\src'),
+    (Join-Path $RepoRoot 'server\tsconfig.json'),
+    (Join-Path $RepoRoot 'server\tsconfig.build.json'),
+    (Join-Path $RepoRoot 'server\package.json'),
+    (Join-Path $RepoRoot 'package.json')
+  )
+  $webBuildInputs = @(
+    (Join-Path $RepoRoot 'web\src'),
+    (Join-Path $RepoRoot 'web\index.html'),
+    (Join-Path $RepoRoot 'web\vite.config.ts'),
+    (Join-Path $RepoRoot 'web\tsconfig.json'),
+    (Join-Path $RepoRoot 'web\package.json'),
+    (Join-Path $RepoRoot 'web\tailwind.config.js'),
+    (Join-Path $RepoRoot 'web\postcss.config.js'),
+    (Join-Path $RepoRoot 'package.json')
+  )
+  $serverNeedsBuild = $Rebuild -or (Test-SourceNewerThan -SourcePaths $serverBuildInputs -OutputPath $serverDistEntry)
+  $webNeedsBuild = $Rebuild -or (Test-SourceNewerThan -SourcePaths $webBuildInputs -OutputPath $webDistIndex)
+  $needsBuild = $serverNeedsBuild -or $webNeedsBuild
 
   if ($needsBuild) {
-    Write-Host "[INFO] 检测到缺失构建产物或指定了 -Rebuild，正在执行 npm run build ..." -ForegroundColor Cyan
+    Write-Host "[INFO] 检测到构建产物缺失或落后于源文件，正在执行 npm run build ..." -ForegroundColor Cyan
     & npm run build
     if ($LASTEXITCODE -ne 0) {
       Write-Host "[ERROR] npm run build 失败（退出码 $LASTEXITCODE）。" -ForegroundColor Red
@@ -112,7 +161,7 @@ try {
     }
     Write-Host "[OK] 服务端与前端控制台构建完成。" -ForegroundColor Green
   } else {
-    Write-Host "[OK] 已检测到 server/dist 与 web/dist，跳过构建（如需重编请加 -Rebuild）。" -ForegroundColor Green
+    Write-Host "[OK] server/dist 与 web/dist 均为最新，跳过构建（如需强制重编请加 -Rebuild）。" -ForegroundColor Green
   }
 
   # 5. Print startup summary & quick tips
