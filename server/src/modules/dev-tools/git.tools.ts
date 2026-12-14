@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
+import type { HubConfig } from '../../core/config.store.js';
 import {
   errorResult,
   formatZodError,
@@ -17,6 +18,302 @@ export interface GitExecResult {
   stdout: string;
   stderr: string;
   exitCode: number;
+}
+
+export interface GitWorktreeInfo {
+  path: string;
+  head?: string;
+  branch?: string;
+  detached: boolean;
+  bare: boolean;
+  dirty?: boolean;
+}
+
+export interface WriteBranchCheckResult {
+  isGitRepo: boolean;
+  gitRoot?: string;
+  branch?: string;
+}
+
+export function isAllowedWriteBranch(
+  branch: string,
+  prefixes: readonly string[],
+): boolean {
+  if (!branch || branch === 'HEAD') return false;
+  return prefixes.some((prefix) => prefix.length > 0 && branch.startsWith(prefix));
+}
+
+function findExistingDirForPath(targetPath: string): string | undefined {
+  let cursor = path.resolve(targetPath);
+  while (true) {
+    try {
+      const stat = fs.statSync(cursor);
+      if (stat.isDirectory()) return cursor;
+      return path.dirname(cursor);
+    } catch {
+      const parent = path.dirname(cursor);
+      if (parent === cursor) return undefined;
+      cursor = parent;
+    }
+  }
+}
+
+/**
+ * Enforces `requireIsolatedBranch` for write operations inside Git repositories.
+ * Non-Git directories are unaffected so standalone scripts/configs still work.
+ */
+export async function assertWriteBranchAllowed(
+  targetPath: string,
+  config: Pick<HubConfig, 'protectedBranches' | 'requireIsolatedBranch' | 'allowedWriteBranchPrefixes'>,
+): Promise<WriteBranchCheckResult> {
+  if (!config.requireIsolatedBranch) {
+    return { isGitRepo: false };
+  }
+
+  const probeDir = findExistingDirForPath(targetPath);
+  if (!probeDir) return { isGitRepo: false };
+
+  const inside = await runGit(probeDir, ['rev-parse', '--is-inside-work-tree']);
+  if (inside.exitCode !== 0 || inside.stdout.trim() !== 'true') {
+    return { isGitRepo: false };
+  }
+
+  const [topRes, branchRes] = await Promise.all([
+    runGit(probeDir, ['rev-parse', '--show-toplevel']),
+    runGit(probeDir, ['rev-parse', '--abbrev-ref', 'HEAD']),
+  ]);
+  const gitRoot = topRes.exitCode === 0 ? topRes.stdout.trim() : probeDir;
+  const branch = branchRes.exitCode === 0 ? branchRes.stdout.trim() : 'HEAD';
+
+  if (config.protectedBranches.includes(branch)) {
+    throw new Error(
+      `Blocked: writes on protected branch "${branch}" are forbidden while requireIsolatedBranch is enabled. Use a worktree or branch matching [${config.allowedWriteBranchPrefixes.join(', ')}].`,
+    );
+  }
+
+  if (!isAllowedWriteBranch(branch, config.allowedWriteBranchPrefixes)) {
+    throw new Error(
+      `Blocked: Hub requires isolated branch writes (requireIsolatedBranch=true). Current branch "${branch}" does not match allowedWriteBranchPrefixes [${config.allowedWriteBranchPrefixes.join(', ')}].`,
+    );
+  }
+
+  return { isGitRepo: true, gitRoot, branch };
+}
+
+export async function listGitWorktrees(repoPath: string): Promise<GitWorktreeInfo[]> {
+  const res = await runGit(repoPath, ['worktree', 'list', '--porcelain']);
+  if (res.exitCode !== 0) {
+    throw new Error(res.stderr.trim() || 'git worktree list failed');
+  }
+
+  const worktrees: GitWorktreeInfo[] = [];
+  let current: GitWorktreeInfo | undefined;
+
+  for (const rawLine of res.stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) {
+      if (current) {
+        worktrees.push(current);
+        current = undefined;
+      }
+      continue;
+    }
+    if (line.startsWith('worktree ')) {
+      if (current) worktrees.push(current);
+      current = {
+        path: line.slice('worktree '.length).trim(),
+        detached: false,
+        bare: false,
+      };
+    } else if (current && line.startsWith('HEAD ')) {
+      current.head = line.slice('HEAD '.length).trim();
+    } else if (current && line.startsWith('branch ')) {
+      const ref = line.slice('branch '.length).trim();
+      current.branch = ref.startsWith('refs/heads/') ? ref.slice('refs/heads/'.length) : ref;
+    } else if (current && line === 'detached') {
+      current.detached = true;
+    } else if (current && line === 'bare') {
+      current.bare = true;
+    }
+  }
+  if (current) worktrees.push(current);
+
+  await Promise.all(
+    worktrees.map(async (wt) => {
+      if (wt.bare || !fs.existsSync(wt.path)) return;
+      const st = await runGit(wt.path, ['status', '--porcelain']);
+      if (st.exitCode === 0) {
+        wt.dirty = st.stdout.trim().length > 0;
+      }
+    }),
+  );
+
+  return worktrees;
+}
+
+export async function createGitWorktree(
+  repoPath: string,
+  branchName: string,
+  worktreePath: string,
+  baseRef?: string,
+): Promise<GitWorktreeInfo> {
+  if (!branchName.trim() || branchName.startsWith('-')) {
+    throw new Error(`Invalid branchName "${branchName}"`);
+  }
+  if (baseRef && baseRef.startsWith('-')) {
+    throw new Error(`Invalid baseRef "${baseRef}"`);
+  }
+
+  const refCheck = await runGit(repoPath, ['show-ref', '--verify', '--quiet', `refs/heads/${branchName}`]);
+  const branchExists = refCheck.exitCode === 0;
+
+  const args = branchExists
+    ? ['worktree', 'add', worktreePath, branchName]
+    : baseRef
+      ? ['worktree', 'add', '-b', branchName, worktreePath, baseRef]
+      : ['worktree', 'add', '-b', branchName, worktreePath];
+
+  const addRes = await runGit(repoPath, args);
+  if (addRes.exitCode !== 0) {
+    throw new Error(addRes.stderr.trim() || addRes.stdout.trim() || 'git worktree add failed');
+  }
+
+  const list = await listGitWorktrees(repoPath);
+  const resolvedTarget = path.resolve(worktreePath).toLowerCase();
+  const matched = list.find((item) => path.resolve(item.path).toLowerCase() === resolvedTarget);
+  return (
+    matched ?? {
+      path: path.resolve(worktreePath),
+      branch: branchName,
+      detached: false,
+      bare: false,
+      dirty: false,
+    }
+  );
+}
+
+export async function getGitWorktreeDiff(
+  repoPath: string,
+  options: { staged?: boolean; filePath?: string } = {},
+): Promise<{
+  branch: string;
+  head: string;
+  dirty: boolean;
+  files: Array<{ status: string; path: string }>;
+  stat: string;
+  diff: string;
+}> {
+  const [branchRes, headRes, statusRes] = await Promise.all([
+    runGit(repoPath, ['rev-parse', '--abbrev-ref', 'HEAD']),
+    runGit(repoPath, ['rev-parse', '--short', 'HEAD']),
+    runGit(repoPath, ['status', '--porcelain']),
+  ]);
+
+  const branch = branchRes.exitCode === 0 ? branchRes.stdout.trim() : 'HEAD';
+  const head = headRes.exitCode === 0 ? headRes.stdout.trim() : '(none)';
+  const files = statusRes.stdout
+    .split(/\r?\n/)
+    .filter((line) => line.length >= 4)
+    .map((line) => ({
+      status: line.slice(0, 2).trim() || '?',
+      path: line.slice(3).trim(),
+    }));
+
+  const baseArgs = options.staged ? ['diff', '--cached'] : ['diff'];
+  const pathArgs = options.filePath ? ['--', options.filePath] : [];
+  const [statRes, diffRes] = await Promise.all([
+    runGit(repoPath, [...baseArgs, '--stat', ...pathArgs]),
+    runGit(repoPath, [...baseArgs, ...pathArgs]),
+  ]);
+
+  if (diffRes.exitCode !== 0) {
+    throw new Error(diffRes.stderr.trim() || 'git diff failed');
+  }
+
+  return {
+    branch,
+    head,
+    dirty: files.length > 0,
+    files,
+    stat: statRes.stdout.trim(),
+    diff: diffRes.stdout,
+  };
+}
+
+export async function mergeWorktreeBranch(
+  repoPath: string,
+  sourceBranch: string,
+  options: { noFf?: boolean; message?: string } = {},
+): Promise<{ currentBranch: string; mergedBranch: string; head: string; output: string }> {
+  if (!sourceBranch.trim() || sourceBranch.startsWith('-')) {
+    throw new Error(`Invalid sourceBranch "${sourceBranch}"`);
+  }
+
+  const branchRes = await runGit(repoPath, ['rev-parse', '--abbrev-ref', 'HEAD']);
+  const currentBranch = branchRes.exitCode === 0 ? branchRes.stdout.trim() : 'HEAD';
+  if (currentBranch === sourceBranch) {
+    throw new Error(`Cannot merge branch "${sourceBranch}" into itself`);
+  }
+
+  const args = ['merge'];
+  if (options.noFf) args.push('--no-ff');
+  if (options.message) args.push('-m', options.message);
+  args.push(sourceBranch);
+
+  const mergeRes = await runGit(repoPath, args);
+  if (mergeRes.exitCode !== 0) {
+    throw new Error(mergeRes.stderr.trim() || mergeRes.stdout.trim() || 'git merge failed');
+  }
+
+  const headRes = await runGit(repoPath, ['rev-parse', '--short', 'HEAD']);
+  return {
+    currentBranch,
+    mergedBranch: sourceBranch,
+    head: headRes.exitCode === 0 ? headRes.stdout.trim() : '(unknown)',
+    output: [mergeRes.stdout.trim(), mergeRes.stderr.trim()].filter(Boolean).join('\n'),
+  };
+}
+
+export async function rollbackWorktree(
+  repoPath: string,
+  options: { targetRef?: string; cleanUntracked?: boolean } = {},
+): Promise<{ branch: string; previousHead: string; currentHead: string; output: string }> {
+  const targetRef = options.targetRef?.trim() || 'HEAD';
+  if (targetRef.startsWith('-')) {
+    throw new Error(`Invalid targetRef "${targetRef}"`);
+  }
+
+  const [branchRes, prevRes, verifyRes] = await Promise.all([
+    runGit(repoPath, ['rev-parse', '--abbrev-ref', 'HEAD']),
+    runGit(repoPath, ['rev-parse', '--short', 'HEAD']),
+    runGit(repoPath, ['rev-parse', '--verify', `${targetRef}^{commit}`]),
+  ]);
+
+  if (verifyRes.exitCode !== 0) {
+    throw new Error(`Unknown or invalid targetRef "${targetRef}": ${verifyRes.stderr.trim()}`);
+  }
+
+  const targetSha = verifyRes.stdout.trim();
+  const resetRes = await runGit(repoPath, ['reset', '--hard', targetSha]);
+  if (resetRes.exitCode !== 0) {
+    throw new Error(resetRes.stderr.trim() || 'git reset --hard failed');
+  }
+
+  const outputs = [resetRes.stdout.trim()];
+  if (options.cleanUntracked) {
+    const cleanRes = await runGit(repoPath, ['clean', '-fd']);
+    if (cleanRes.exitCode !== 0) {
+      throw new Error(cleanRes.stderr.trim() || 'git clean -fd failed');
+    }
+    if (cleanRes.stdout.trim()) outputs.push(cleanRes.stdout.trim());
+  }
+
+  return {
+    branch: branchRes.exitCode === 0 ? branchRes.stdout.trim() : 'HEAD',
+    previousHead: prevRes.exitCode === 0 ? prevRes.stdout.trim() : '(none)',
+    currentHead: targetSha.slice(0, 7),
+    output: outputs.filter(Boolean).join('\n'),
+  };
 }
 
 function runGit(
@@ -492,13 +789,16 @@ export function createGitTools(runtime: DevToolsRuntime): RegisteredTool[] {
           return errorResult(branchRes.stderr.trim() || 'Failed to resolve current branch');
         }
         const currentBranch = branchRes.stdout.trim();
-        const protectedBranches = runtime.getConfig().protectedBranches;
+        const config = runtime.getConfig();
+        const protectedBranches = config.protectedBranches;
 
         if (protectedBranches.includes(currentBranch)) {
           return errorResult(
             `Blocked: direct commits to protected branch "${currentBranch}" are forbidden (protectedBranches: [${protectedBranches.join(', ')}]). Switch to a feature branch first.`,
           );
         }
+
+        await assertWriteBranchAllowed(gitRoot, config);
 
         let relPaths: string[] | undefined;
         if (paths && paths.length > 0) {
@@ -572,6 +872,7 @@ export function createGitTools(runtime: DevToolsRuntime): RegisteredTool[] {
 
       try {
         const { gitRoot } = await resolveGuardedRepo(runtime, repoPath);
+        await assertWriteBranchAllowed(gitRoot, runtime.getConfig());
 
         const prevRes = await runGit(gitRoot, ['rev-parse', '--short', 'HEAD']);
         const previousHead = prevRes.exitCode === 0 ? prevRes.stdout.trim() : '(none)';

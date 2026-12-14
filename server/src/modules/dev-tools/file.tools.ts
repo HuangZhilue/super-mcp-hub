@@ -12,6 +12,7 @@ import {
   type RegisteredTool,
   type ToolCallResult,
 } from './tool.util.js';
+import { assertWriteBranchAllowed } from './git.tools.js';
 import { assertInWorkspace } from './workspace.guard.js';
 
 export const IGNORED_DIR_NAMES = new Set(['node_modules', '.git', 'dist']);
@@ -1007,6 +1008,7 @@ export function createFileTools(
       const { filePath, oldText, newText, edits, createReviewLink } = parsed.data;
       try {
         const realPath = guardWorkspacePath(runtime, filePath);
+        await assertWriteBranchAllowed(realPath, runtime.getConfig());
         const stat = fs.statSync(realPath);
         if (!stat.isFile()) {
           return errorResult(`Target is not a regular file: ${filePath}`);
@@ -1116,13 +1118,14 @@ export function createFileTools(
       idempotentHint: false,
       openWorldHint: false,
     },
-    handler: (args) => {
+    handler: async (args) => {
       const parsed = fsWriteNewSchema.safeParse(args);
       if (!parsed.success) return errorResult(formatZodError(parsed.error));
 
       const { filePath, content, overwrite } = parsed.data;
       try {
         const realPath = guardWorkspacePath(runtime, filePath);
+        await assertWriteBranchAllowed(realPath, runtime.getConfig());
 
         if (fs.existsSync(realPath)) {
           const stat = fs.statSync(realPath);

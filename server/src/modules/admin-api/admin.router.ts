@@ -26,6 +26,14 @@ import {
 import type { HubDatabase } from '../../core/db.js';
 import type { HubEnv } from '../../core/env.js';
 import { redactText, rootLogger, type Logger } from '../../core/logger.js';
+import {
+  createGitWorktree,
+  getGitWorktreeDiff,
+  listGitWorktrees,
+  mergeWorktreeBranch,
+  rollbackWorktree,
+} from '../dev-tools/git.tools.js';
+import { assertInWorkspace } from '../dev-tools/workspace.guard.js';
 import { DoctorService, type DoctorProbe } from '../doctor/doctor.service.js';
 import { resolveProxy, validateProxyTargets } from '../frpc/frpc.config.js';
 import type { FrpcSupervisor } from '../frpc/frpc.supervisor.js';
@@ -69,6 +77,9 @@ export interface AdminRouterOptions {
 const securityUpdateSchema = z
   .object({
     codingMode: codingModeSchema.optional(),
+    readOnlyMode: z.boolean().optional(),
+    requireIsolatedBranch: z.boolean().optional(),
+    allowedWriteBranchPrefixes: z.array(z.string().min(1)).optional(),
     workspaceRoots: z.array(z.string().min(1)).optional(),
     protectedBranches: z.array(z.string().min(1)).optional(),
     blockedCommandPatterns: z.array(z.string()).optional(),
@@ -76,6 +87,38 @@ const securityUpdateSchema = z
     allowReviewActions: z.boolean().optional(),
     exposeMode: exposeModeSchema.optional(),
     publicBaseUrl: z.string().url().optional(),
+  })
+  .strict();
+
+const readOnlyModeBodySchema = z
+  .object({
+    readOnlyMode: z.boolean(),
+  })
+  .strict();
+
+const adminGitWorktreeCreateSchema = z
+  .object({
+    repoPath: z.string().min(1),
+    branchName: z.string().min(1).max(120),
+    worktreePath: z.string().min(1).optional(),
+    baseRef: z.string().min(1).max(120).optional(),
+  })
+  .strict();
+
+const adminGitMergeSchema = z
+  .object({
+    repoPath: z.string().min(1),
+    sourceBranch: z.string().min(1).max(120),
+    noFf: z.boolean().optional(),
+    message: z.string().min(1).max(500).optional(),
+  })
+  .strict();
+
+const adminGitRollbackSchema = z
+  .object({
+    repoPath: z.string().min(1),
+    targetRef: z.string().min(1).max(120).optional(),
+    cleanUntracked: z.boolean().optional(),
   })
   .strict();
 
@@ -354,6 +397,9 @@ export function createAdminRouter(options: AdminRouterOptions): Router {
           codingMode: cfg.codingMode,
           effectiveCodingMode: profile?.codingMode ?? cfg.codingMode,
           exposeMode: cfg.exposeMode,
+          readOnlyMode: cfg.readOnlyMode,
+          requireIsolatedBranch: cfg.requireIsolatedBranch,
+          allowedWriteBranchPrefixes: cfg.allowedWriteBranchPrefixes,
           publicDiffReview: cfg.publicDiffReview,
           allowReviewActions: cfg.allowReviewActions,
           workspaceRoots: cfg.workspaceRoots,
@@ -443,6 +489,9 @@ export function createAdminRouter(options: AdminRouterOptions): Router {
               codingMode: cfg.codingMode,
               effectiveCodingMode: profile?.codingMode ?? cfg.codingMode,
               exposeMode: cfg.exposeMode,
+              readOnlyMode: cfg.readOnlyMode,
+              requireIsolatedBranch: cfg.requireIsolatedBranch,
+              allowedWriteBranchPrefixes: cfg.allowedWriteBranchPrefixes,
               today: { from: today, toolCalls: Number(calls?.total ?? 0) },
               oauth: {
                 hasStaticClient: Boolean(options.env.oauthClientId),
@@ -533,6 +582,13 @@ export function createAdminRouter(options: AdminRouterOptions): Router {
                 }
               }
         if (patch.exposeMode !== undefined) draft.exposeMode = patch.exposeMode;
+        if (patch.readOnlyMode !== undefined) draft.readOnlyMode = patch.readOnlyMode;
+        if (patch.requireIsolatedBranch !== undefined) {
+          draft.requireIsolatedBranch = patch.requireIsolatedBranch;
+        }
+        if (patch.allowedWriteBranchPrefixes !== undefined) {
+          draft.allowedWriteBranchPrefixes = [...patch.allowedWriteBranchPrefixes];
+        }
         if (patch.workspaceRoots !== undefined) draft.workspaceRoots = [...patch.workspaceRoots];
         if (patch.protectedBranches !== undefined) draft.protectedBranches = [...patch.protectedBranches];
         if (patch.blockedCommandPatterns !== undefined) {
@@ -545,6 +601,170 @@ export function createAdminRouter(options: AdminRouterOptions): Router {
       });
       logger.info('security config updated', { keys: Object.keys(patch) });
       res.status(200).json({ config: next });
+    }),
+  );
+
+  router.put(
+    '/read-only',
+    asyncHandler(async (req, res) => {
+      const parsed = readOnlyModeBodySchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        const issues = parsed.error.issues.map((i) => `${i.path.join('.') || 'root'}: ${i.message}`);
+        sendError(res, 400, 'invalid_body', issues.join('; '));
+        return;
+      }
+      const next = await options.configStore.update((draft) => {
+        draft.readOnlyMode = parsed.data.readOnlyMode;
+        return draft;
+      });
+      logger.info('readOnlyMode updated', { readOnlyMode: next.readOnlyMode });
+      res.status(200).json({ readOnlyMode: next.readOnlyMode, config: next });
+    }),
+  );
+
+  /* ------------------------------------------------------------------------ */
+  /* Local Git Worktree Handoff API (3334 loopback only)                      */
+  /* ------------------------------------------------------------------------ */
+
+  const guardAdminRepoPath = (targetPath: string): string => {
+    const cfg = config();
+    return assertInWorkspace(targetPath, cfg.workspaceRoots, {
+      configPath: options.env.configPath,
+      dataDir: options.env.dataDir,
+    });
+  };
+
+  router.get(
+    '/git/worktrees',
+    asyncHandler(async (req, res) => {
+      const repoPath = typeof req.query.repoPath === 'string' ? req.query.repoPath.trim() : '';
+      if (!repoPath) {
+        sendError(res, 400, 'invalid_query', 'query parameter "repoPath" is required');
+        return;
+      }
+      let realRepo: string;
+      try {
+        realRepo = guardAdminRepoPath(repoPath);
+      } catch (error) {
+        sendError(res, 403, 'outside_workspace', error instanceof Error ? error.message : String(error));
+        return;
+      }
+      const worktrees = await listGitWorktrees(realRepo);
+      res.status(200).json({ repoPath: realRepo, worktrees });
+    }),
+  );
+
+  router.post(
+    '/git/worktrees',
+    asyncHandler(async (req, res) => {
+      const parsed = adminGitWorktreeCreateSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        const issues = parsed.error.issues.map((i) => `${i.path.join('.') || 'root'}: ${i.message}`);
+        sendError(res, 400, 'invalid_body', issues.join('; '));
+        return;
+      }
+      const { repoPath, branchName, baseRef } = parsed.data;
+      let realRepo: string;
+      let targetWorktreePath: string;
+      try {
+        realRepo = guardAdminRepoPath(repoPath);
+        const defaultSlug = branchName.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'worktree';
+        const candidatePath = parsed.data.worktreePath
+          ? parsed.data.worktreePath
+          : path.join(realRepo, '.worktrees', defaultSlug);
+        targetWorktreePath = guardAdminRepoPath(candidatePath);
+      } catch (error) {
+        sendError(res, 403, 'outside_workspace', error instanceof Error ? error.message : String(error));
+        return;
+      }
+      const worktree = await createGitWorktree(realRepo, branchName, targetWorktreePath, baseRef);
+      logger.info('git worktree created', { repoPath: realRepo, branchName, worktreePath: worktree.path });
+      res.status(201).json({ worktree });
+    }),
+  );
+
+  router.get(
+    '/git/diff',
+    asyncHandler(async (req, res) => {
+      const repoPath = typeof req.query.repoPath === 'string' ? req.query.repoPath.trim() : '';
+      if (!repoPath) {
+        sendError(res, 400, 'invalid_query', 'query parameter "repoPath" is required');
+        return;
+      }
+      const staged = req.query.staged === 'true' || req.query.staged === '1';
+      const filePath = typeof req.query.filePath === 'string' && req.query.filePath.trim()
+        ? req.query.filePath.trim()
+        : undefined;
+      let realRepo: string;
+      try {
+        realRepo = guardAdminRepoPath(repoPath);
+      } catch (error) {
+        sendError(res, 403, 'outside_workspace', error instanceof Error ? error.message : String(error));
+        return;
+      }
+      const snapshot = await getGitWorktreeDiff(realRepo, {
+        staged,
+        ...(filePath ? { filePath } : {}),
+      });
+      res.status(200).json({ repoPath: realRepo, ...snapshot });
+    }),
+  );
+
+  router.post(
+    '/git/merge',
+    asyncHandler(async (req, res) => {
+      const parsed = adminGitMergeSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        const issues = parsed.error.issues.map((i) => `${i.path.join('.') || 'root'}: ${i.message}`);
+        sendError(res, 400, 'invalid_body', issues.join('; '));
+        return;
+      }
+      let realRepo: string;
+      try {
+        realRepo = guardAdminRepoPath(parsed.data.repoPath);
+      } catch (error) {
+        sendError(res, 403, 'outside_workspace', error instanceof Error ? error.message : String(error));
+        return;
+      }
+      const result = await mergeWorktreeBranch(realRepo, parsed.data.sourceBranch, {
+        ...(parsed.data.noFf !== undefined ? { noFf: parsed.data.noFf } : {}),
+        ...(parsed.data.message !== undefined ? { message: parsed.data.message } : {}),
+      });
+      logger.info('git branch merged via admin api', {
+        repoPath: realRepo,
+        sourceBranch: parsed.data.sourceBranch,
+        currentBranch: result.currentBranch,
+      });
+      res.status(200).json({ repoPath: realRepo, ...result });
+    }),
+  );
+
+  router.post(
+    '/git/rollback',
+    asyncHandler(async (req, res) => {
+      const parsed = adminGitRollbackSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        const issues = parsed.error.issues.map((i) => `${i.path.join('.') || 'root'}: ${i.message}`);
+        sendError(res, 400, 'invalid_body', issues.join('; '));
+        return;
+      }
+      let realRepo: string;
+      try {
+        realRepo = guardAdminRepoPath(parsed.data.repoPath);
+      } catch (error) {
+        sendError(res, 403, 'outside_workspace', error instanceof Error ? error.message : String(error));
+        return;
+      }
+      const result = await rollbackWorktree(realRepo, {
+        ...(parsed.data.targetRef !== undefined ? { targetRef: parsed.data.targetRef } : {}),
+        ...(parsed.data.cleanUntracked !== undefined ? { cleanUntracked: parsed.data.cleanUntracked } : {}),
+      });
+      logger.info('git worktree rolled back via admin api', {
+        repoPath: realRepo,
+        branch: result.branch,
+        currentHead: result.currentHead,
+      });
+      res.status(200).json({ repoPath: realRepo, ...result });
     }),
   );
 

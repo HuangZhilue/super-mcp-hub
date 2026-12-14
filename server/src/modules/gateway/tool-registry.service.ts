@@ -407,12 +407,30 @@ export class ToolRegistryService {
           `Tool "${toolName}" is not enabled in the active profile`,
         );
       }
+      if (config.readOnlyMode && builtin.annotations.readOnlyHint !== true) {
+        throw new ToolAccessError(
+          toolName,
+          `Hub is in read-only mode (readOnlyMode=true); write/mutating tool "${toolName}" is blocked. Switch to writable mode in the local Admin console or Cockpit panel first.`,
+        );
+      }
       const result = await builtin.handler(args, context);
       return { result };
     }
 
     const externalTarget = this.resolveExternalTarget(config, profile, toolName);
     if (externalTarget) {
+      if (config.readOnlyMode) {
+        const descriptors = await this.mcpPool.listToolsForServer(externalTarget.serverId);
+        const descriptor = descriptors.find(
+          (d) => d.rawName === externalTarget.rawToolName || d.name === toolName,
+        );
+        if (!descriptor || descriptor.annotations.readOnlyHint !== true) {
+          throw new ToolAccessError(
+            toolName,
+            `Hub is in read-only mode (readOnlyMode=true); external write/mutating tool "${toolName}" is blocked. Switch to writable mode in the local Admin console or Cockpit panel first.`,
+          );
+        }
+      }
       const result = await this.mcpPool.callServerTool(
         externalTarget.serverId,
         externalTarget.rawToolName,
@@ -476,6 +494,9 @@ export class ToolRegistryService {
       const payload = {
         total: items.length,
         inlineSchemasIncluded: inlineSchemas,
+        readOnlyMode: config.readOnlyMode,
+        requireIsolatedBranch: config.requireIsolatedBranch,
+        allowedWriteBranchPrefixes: config.allowedWriteBranchPrefixes,
         workspaceRoots: config.workspaceRoots,
         tools: items.map((item) => ({
           name: item.name,
@@ -763,7 +784,7 @@ export class ToolRegistryService {
 
     const workspaceSection = [
       '## Configured Workspaces',
-      `Active Profile: ${activeProfileName} (codingMode=${codingMode}, exposeMode=${config.exposeMode})`,
+      `Active Profile: ${activeProfileName} (codingMode=${codingMode}, exposeMode=${config.exposeMode}, readOnlyMode=${String(config.readOnlyMode)}, requireIsolatedBranch=${String(config.requireIsolatedBranch)})`,
       roots.length > 0
         ? roots.map((r) => `- ${r}`).join('\n')
         : '- (none configured; configure workspaceRoots in Admin console)',
@@ -772,11 +793,34 @@ export class ToolRegistryService {
         : 'Project instruction files: none detected in configured workspaceRoots.',
     ].join('\n');
 
-    const sections = [
-      '# Super MCP Hub Remote Development Gateway',
-      modeSection,
-      workspaceSection,
-    ];
+    const sections = ['# Super MCP Hub Remote Development Gateway'];
+
+    if (config.readOnlyMode) {
+      sections.push(
+        [
+          '## Safety Lock (readOnlyMode: ON)',
+          '- The Hub is currently locked in **READ-ONLY** mode.',
+          '- All write, edit, git-commit/rollback, shell execution, and non-read-only external tools are hard-blocked.',
+          '- Limit yourself to read-only inspection and planning until the user unlocks write mode locally.',
+        ].join('\n'),
+      );
+    }
+
+    if (config.requireIsolatedBranch) {
+      const prefixes =
+        config.allowedWriteBranchPrefixes.length > 0
+          ? config.allowedWriteBranchPrefixes.join(', ')
+          : '(none)';
+      sections.push(
+        [
+          '## Git Worktree / Branch Isolation (requireIsolatedBranch: ON)',
+          `- Remote writes inside Git repositories are restricted to isolated branches matching prefixes: [${prefixes}].`,
+          '- Do not edit or commit directly on main/master or local development branches.',
+        ].join('\n'),
+      );
+    }
+
+    sections.push(modeSection, workspaceSection);
 
     if (config.exposeMode === 'meta') {
       sections.push(
