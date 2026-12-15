@@ -23,8 +23,11 @@ import { pushToast } from '@/composables/useHub';
 
 const MAX_ENTRIES = 500;
 const PAUSE_BUFFER_LIMIT = 2_000;
+const FRESH_ANIMATION_MS = 900;
+const MAX_ANIMATED_BATCH = 20;
 
 const entries = shallowRef<AuditLogEntry[]>([]);
+const freshKeys = shallowRef<Set<string>>(new Set());
 const paused = ref(false);
 const connected = ref(false);
 const loading = ref(false);
@@ -43,17 +46,88 @@ let source: EventSource | null = null;
 let highlighterPromise: Promise<typeof import('@/utils/audit-highlight')> | null = null;
 const highlightedBlocks = new Map<string, import('@/utils/audit-highlight').AuditCodeLine[]>();
 const MAX_HIGHLIGHT_CACHE = 64;
+const freshTimers = new Map<string, ReturnType<typeof setTimeout>>();
+let highestSeenId = -1;
 
 function entryKey(entry: AuditLogEntry): string {
   return entry.id !== undefined ? `id:${entry.id}` : `ts:${entry.ts}:${entry.toolName ?? ''}:${entry.event}`;
 }
 
-function pushEntries(items: AuditLogEntry[]): void {
+function clearFreshHighlights(keys?: Iterable<string>): void {
+  if (!keys) {
+    for (const timer of freshTimers.values()) clearTimeout(timer);
+    freshTimers.clear();
+    if (freshKeys.value.size > 0) freshKeys.value = new Set();
+    return;
+  }
+
+  let changed = false;
+  const next = new Set(freshKeys.value);
+  for (const key of keys) {
+    const timer = freshTimers.get(key);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      freshTimers.delete(key);
+    }
+    if (next.delete(key)) changed = true;
+  }
+  if (changed) freshKeys.value = next;
+}
+
+function markFresh(keys: string[]): void {
+  if (keys.length === 0) return;
+  const targets = keys.slice(0, MAX_ANIMATED_BATCH);
+  const next = new Set(freshKeys.value);
+  for (const key of targets) {
+    next.add(key);
+    const existing = freshTimers.get(key);
+    if (existing !== undefined) clearTimeout(existing);
+    const timer = setTimeout(() => {
+      freshTimers.delete(key);
+      if (!freshKeys.value.has(key)) return;
+      const updated = new Set(freshKeys.value);
+      updated.delete(key);
+      freshKeys.value = updated;
+    }, FRESH_ANIMATION_MS);
+    freshTimers.set(key, timer);
+  }
+  freshKeys.value = next;
+}
+
+function isFreshEntry(entry: AuditLogEntry): boolean {
+  return freshKeys.value.has(entryKey(entry));
+}
+
+function freshRowClass(entry: AuditLogEntry): string {
+  if (!isFreshEntry(entry)) return '';
+  if (!entry.ok || entry.level === 'error') return 'audit-row-fresh audit-row-fresh-fail';
+  if (entry.level === 'warn') return 'audit-row-fresh audit-row-fresh-warn';
+  return 'audit-row-fresh audit-row-fresh-ok';
+}
+
+function pushEntries(items: AuditLogEntry[], animate = false): void {
   if (items.length === 0) return;
   const seen = new Set(entries.value.map(entryKey));
   const fresh = items.filter((item) => !seen.has(entryKey(item)));
   if (fresh.length === 0) return;
-  entries.value = [...fresh.slice().reverse(), ...entries.value].slice(0, MAX_ENTRIES);
+
+  const orderedFresh = fresh.slice().reverse();
+  const animatableKeys = animate
+    ? orderedFresh
+        .filter((item) => item.id === undefined || item.id > highestSeenId)
+        .map(entryKey)
+    : [];
+
+  for (const item of fresh) {
+    if (item.id !== undefined && item.id > highestSeenId) {
+      highestSeenId = item.id;
+    }
+  }
+
+  entries.value = [...orderedFresh, ...entries.value].slice(0, MAX_ENTRIES);
+  if (animatableKeys.length > 0) {
+    markFresh(animatableKeys);
+  }
 }
 
 function handleEvent(entry: AuditLogEntry): void {
@@ -62,7 +136,7 @@ function handleEvent(entry: AuditLogEntry): void {
     droppedWhilePaused.value = buffer.value.length;
     return;
   }
-  pushEntries([entry]);
+  pushEntries([entry], true);
 }
 
 function connect(): void {
@@ -98,7 +172,12 @@ async function loadHistory(): Promise<void> {
   loading.value = true;
   try {
     const data = await api.logs({ limit: 200 });
+    clearFreshHighlights();
     entries.value = data.entries;
+    highestSeenId = data.entries.reduce(
+      (max, item) => (item.id !== undefined && item.id > max ? item.id : max),
+      -1,
+    );
     error.value = null;
   } catch (err) {
     error.value = describeError(err);
@@ -110,7 +189,7 @@ async function loadHistory(): Promise<void> {
 function togglePause(): void {
   paused.value = !paused.value;
   if (!paused.value) {
-    pushEntries(buffer.value);
+    pushEntries(buffer.value, true);
     buffer.value = [];
     droppedWhilePaused.value = 0;
     pushToast('ok', '已恢复实时滚动');
@@ -231,6 +310,7 @@ function formatTime(ts: number): string {
 
 function clearDisplayedLogs(): void {
   const visibleKeys = new Set(filtered.value.map(entryKey));
+  clearFreshHighlights(visibleKeys);
   entries.value = entries.value.filter((entry) => !visibleKeys.has(entryKey(entry)));
   expanded.value = new Set([...expanded.value].filter((key) => !visibleKeys.has(key)));
   clearOpen.value = false;
@@ -243,6 +323,7 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
+  clearFreshHighlights();
   disconnect();
 });
 </script>
@@ -311,10 +392,15 @@ onBeforeUnmount(() => {
 
       <div class="max-h-[calc(100vh-19rem)] overflow-auto">
         <ul v-if="filtered.length" class="divide-y divide-ink-800">
-          <li v-for="entry in filtered" :key="entryKey(entry)" class="audit-item text-2xs">
+          <li
+            v-for="entry in filtered"
+            :key="entryKey(entry)"
+            class="audit-item text-2xs"
+            :class="{ 'audit-item-fresh': isFreshEntry(entry) }"
+          >
             <button
               class="audit-row group w-full px-3 py-2 text-left transition-colors hover:bg-ink-800/70"
-              :class="entry.ok ? 'audit-row-ok' : 'audit-row-fail'"
+              :class="[entry.ok ? 'audit-row-ok' : 'audit-row-fail', freshRowClass(entry)]"
               :aria-expanded="expanded.has(entryKey(entry))"
               :aria-label="`${entry.ok ? '成功' : '失败'} 事件 ${entry.id ?? '未知'} ${formatTime(entry.ts)}，Profile ${entry.profile ?? '未知'}，Client ${entry.clientId ?? '未知'}，${entry.event} ${entry.toolName ?? ''}`"
               @click="toggleExpand(entryKey(entry))"
@@ -435,11 +521,185 @@ onBeforeUnmount(() => {
   border-left: 2px solid transparent;
 }
 
+.audit-item-fresh {
+  animation: audit-item-enter 300ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
 .audit-row {
+  position: relative;
+  overflow: hidden;
   display: grid;
   grid-template-columns: 1rem 1rem minmax(2.5rem, auto) minmax(7.5rem, auto) minmax(3.5rem, max-content) minmax(6rem, 11rem) auto auto minmax(8rem, 1.5fr) auto auto auto;
   align-items: center;
   column-gap: 0.6rem;
+}
+
+.audit-row > * {
+  position: relative;
+  z-index: 1;
+}
+
+.audit-row-fresh {
+  --audit-fresh-accent: #38bdf8;
+  --audit-fresh-grad-start: rgb(56 189 248 / 0.34);
+  --audit-fresh-grad-mid: rgb(47 129 247 / 0.22);
+  --audit-fresh-grad-end: rgb(63 185 80 / 0.1);
+  --audit-fresh-glow: rgb(56 189 248 / 0.72);
+  --audit-fresh-edge: rgb(56 189 248 / 0.3);
+  --audit-fresh-sweep: rgb(186 230 253 / 0.22);
+}
+
+.audit-row-fresh-warn {
+  --audit-fresh-accent: #f5c542;
+  --audit-fresh-grad-start: rgb(227 179 65 / 0.36);
+  --audit-fresh-grad-mid: rgb(245 158 11 / 0.2);
+  --audit-fresh-grad-end: rgb(227 179 65 / 0.06);
+  --audit-fresh-glow: rgb(227 179 65 / 0.75);
+  --audit-fresh-edge: rgb(227 179 65 / 0.3);
+  --audit-fresh-sweep: rgb(254 240 138 / 0.22);
+}
+
+.audit-row-fresh-fail {
+  --audit-fresh-accent: #ff7b72;
+  --audit-fresh-grad-start: rgb(248 81 73 / 0.4);
+  --audit-fresh-grad-mid: rgb(255 123 114 / 0.22);
+  --audit-fresh-grad-end: rgb(248 81 73 / 0.08);
+  --audit-fresh-glow: rgb(248 81 73 / 0.8);
+  --audit-fresh-edge: rgb(255 123 114 / 0.32);
+  --audit-fresh-sweep: rgb(254 202 202 / 0.24);
+}
+
+.audit-row-fresh::before,
+.audit-row-fresh::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.audit-row-fresh::before {
+  background: linear-gradient(
+    90deg,
+    var(--audit-fresh-grad-start) 0%,
+    var(--audit-fresh-grad-mid) 38%,
+    var(--audit-fresh-grad-end) 72%,
+    transparent 100%
+  );
+  box-shadow:
+    inset 3px 0 0 0 var(--audit-fresh-accent),
+    inset 20px 0 28px -14px var(--audit-fresh-glow),
+    inset 0 1px 0 0 var(--audit-fresh-edge);
+  animation: audit-fresh-gradient 850ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.audit-row-fresh::after {
+  background: linear-gradient(
+    105deg,
+    transparent 0%,
+    transparent 30%,
+    var(--audit-fresh-sweep) 50%,
+    transparent 70%,
+    transparent 100%
+  );
+  animation: audit-fresh-sweep 680ms cubic-bezier(0.25, 0.8, 0.25, 1) both;
+}
+
+.audit-row-fresh .audit-status {
+  animation: audit-fresh-icon-pop 650ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.audit-row-fresh .audit-id {
+  animation: audit-fresh-id-glow 650ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes audit-item-enter {
+  0% {
+    opacity: 0.35;
+    transform: translateY(-6px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes audit-fresh-gradient {
+  0% {
+    opacity: 0;
+  }
+  14% {
+    opacity: 1;
+  }
+  34% {
+    opacity: 0.9;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes audit-fresh-sweep {
+  0% {
+    opacity: 0;
+    transform: translateX(-100%);
+  }
+  18% {
+    opacity: 1;
+  }
+  72% {
+    opacity: 0.65;
+  }
+  100% {
+    opacity: 0;
+    transform: translateX(100%);
+  }
+}
+
+@keyframes audit-fresh-icon-pop {
+  0% {
+    filter: brightness(1);
+    transform: scale(1);
+  }
+  22% {
+    filter: brightness(1.38);
+    transform: scale(1.18);
+  }
+  100% {
+    filter: brightness(1);
+    transform: scale(1);
+  }
+}
+
+@keyframes audit-fresh-id-glow {
+  0% {
+    filter: brightness(1);
+    text-shadow: none;
+  }
+  22% {
+    filter: brightness(1.35);
+    text-shadow: 0 0 10px var(--audit-fresh-glow);
+  }
+  100% {
+    filter: brightness(1);
+    text-shadow: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .audit-item-fresh,
+  .audit-row-fresh .audit-status,
+  .audit-row-fresh .audit-id {
+    animation: none;
+  }
+
+  .audit-row-fresh::before {
+    animation-duration: 600ms;
+  }
+
+  .audit-row-fresh::after {
+    display: none;
+  }
 }
 
 .audit-row-ok {
