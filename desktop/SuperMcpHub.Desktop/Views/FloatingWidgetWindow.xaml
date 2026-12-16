@@ -43,6 +43,8 @@
             Height="48"
             ClipToBounds="True"
             Background="Transparent"
+            ToolTip="{Binding PillHeaderTooltip}"
+            behaviors:RoundedClip.CornerRadius="{Binding PillHeaderCornerRadius}"
             MouseLeftButtonDown="PillHeader_MouseLeftButtonDown"
             MouseMove="PillHeader_MouseMove"
             MouseLeftButtonUp="PillHeader_MouseLeftButtonUp">
@@ -55,30 +57,63 @@
             <ColumnDefinition Width="Auto" />
           </Grid.ColumnDefinitions>
 
-          <!-- Latest / Running Audit Log Status Badge (matches row status icons 1:1) -->
-          <Border x:Name="PillLogBadgeHost"
-                  Grid.Column="0"
-                  Width="24"
-                  Height="24"
-                  Margin="0,0,9,0"
-                  VerticalAlignment="Center"
-                  CornerRadius="7"
-                  Background="{Binding PillLogBackground}"
-                  BorderBrush="{Binding PillLogBorderBrush}"
-                  BorderThickness="1"
-                  RenderTransformOrigin="0.5,0.5"
-                  ToolTip="{Binding PillLogStatusTooltip}">
-            <TextBlock Text="{Binding PillLogGlyph}"
-                       Foreground="{Binding PillLogForeground}"
-                       FontSize="12.5"
-                       FontWeight="Bold"
-                       HorizontalAlignment="Center"
-                       VerticalAlignment="Center"
-                       RenderTransformOrigin="0.5,0.5"
-                       behaviors:SpinAnimation.IsSpinning="{Binding PillLogIsRunning}" />
-          </Border>
+          <!-- SSE Channel Connection Dot (Online=Green, Reconnecting=Pulsing Amber, Offline=Red) -->
+          <Grid Grid.Column="0"
+                Width="14"
+                Height="14"
+                Margin="0,0,9,0"
+                VerticalAlignment="Center"
+                Background="Transparent"
+                ToolTip="{Binding ConnectionTooltip}">
+            <Ellipse Width="14"
+                     Height="14"
+                     Fill="{Binding ConnectionBrush}"
+                     Opacity="0.18">
+              <Ellipse.Style>
+                <Style TargetType="Ellipse">
+                  <Style.Triggers>
+                    <DataTrigger Binding="{Binding IsConnectionAttention}" Value="True">
+                      <DataTrigger.EnterActions>
+                        <BeginStoryboard x:Name="ConnectionHaloPulse">
+                          <Storyboard RepeatBehavior="Forever" AutoReverse="True">
+                            <DoubleAnimation Storyboard.TargetProperty="Opacity" From="0.14" To="0.52" Duration="0:0:0.7" />
+                          </Storyboard>
+                        </BeginStoryboard>
+                      </DataTrigger.EnterActions>
+                      <DataTrigger.ExitActions>
+                        <StopStoryboard BeginStoryboardName="ConnectionHaloPulse" />
+                      </DataTrigger.ExitActions>
+                    </DataTrigger>
+                  </Style.Triggers>
+                </Style>
+              </Ellipse.Style>
+            </Ellipse>
+            <Ellipse Width="7"
+                     Height="7"
+                     Fill="{Binding ConnectionBrush}">
+              <Ellipse.Style>
+                <Style TargetType="Ellipse">
+                  <Setter Property="Opacity" Value="1" />
+                  <Style.Triggers>
+                    <DataTrigger Binding="{Binding IsReconnecting}" Value="True">
+                      <DataTrigger.EnterActions>
+                        <BeginStoryboard x:Name="ConnectionDotPulse">
+                          <Storyboard RepeatBehavior="Forever" AutoReverse="True">
+                            <DoubleAnimation Storyboard.TargetProperty="Opacity" From="0.35" To="1.0" Duration="0:0:0.65" />
+                          </Storyboard>
+                        </BeginStoryboard>
+                      </DataTrigger.EnterActions>
+                      <DataTrigger.ExitActions>
+                        <StopStoryboard BeginStoryboardName="ConnectionDotPulse" />
+                      </DataTrigger.ExitActions>
+                    </DataTrigger>
+                  </Style.Triggers>
+                </Style>
+              </Ellipse.Style>
+            </Ellipse>
+          </Grid>
 
-          <!-- Ticker: Current Running / Latest Tool & Metadata + Dedicated SSE Connection Dot -->
+          <!-- Ticker: Current Running / Latest Tool & Metadata -->
           <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,8,0">
             <TextBlock Text="{Binding PillPrimaryText}"
                        Foreground="{StaticResource Ink100Brush}"
@@ -86,63 +121,12 @@
                        FontSize="12"
                        FontWeight="SemiBold"
                        TextTrimming="CharacterEllipsis" />
-            <Grid Margin="0,2,0,0">
-              <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="*" />
-              </Grid.ColumnDefinitions>
-
-              <!-- Dedicated SSE Channel Health Dot (independent from log pass/fail) -->
-              <Grid Grid.Column="0"
-                    Width="10"
-                    Height="10"
-                    Margin="0,0,5,0"
-                    VerticalAlignment="Center"
-                    Background="Transparent"
-                    ToolTip="{Binding ConnectionTooltip}">
-                <Ellipse Width="10"
-                         Height="10"
-                         Fill="{Binding ConnectionBrush}"
-                         Opacity="0.22">
-                  <Ellipse.Style>
-                    <Style TargetType="Ellipse">
-                      <Style.Triggers>
-                        <DataTrigger Binding="{Binding IsDisconnected}" Value="True">
-                          <DataTrigger.EnterActions>
-                            <BeginStoryboard x:Name="DisconnectPulse">
-                              <Storyboard RepeatBehavior="Forever" AutoReverse="True">
-                                <DoubleAnimation Storyboard.TargetProperty="Opacity" From="0.15" To="0.6" Duration="0:0:0.75" />
-                              </Storyboard>
-                            </BeginStoryboard>
-                          </DataTrigger.EnterActions>
-                          <DataTrigger.ExitActions>
-                            <StopStoryboard BeginStoryboardName="DisconnectPulse" />
-                          </DataTrigger.ExitActions>
-                        </DataTrigger>
-                      </Style.Triggers>
-                    </Style>
-                  </Ellipse.Style>
-                </Ellipse>
-                <Ellipse Width="5.5" Height="5.5" Fill="{Binding ConnectionBrush}" />
-              </Grid>
-
-              <TextBlock Grid.Column="1"
-                         Text="离线 · "
-                         Foreground="{StaticResource BadBrush}"
-                         FontSize="10.5"
-                         FontWeight="SemiBold"
-                         VerticalAlignment="Center"
-                         Visibility="{Binding IsDisconnected, Converter={StaticResource BoolToVis}}"
-                         ToolTip="{Binding ConnectionTooltip}" />
-
-              <TextBlock Grid.Column="2"
-                         Text="{Binding PillSecondaryText}"
-                         Foreground="{StaticResource Ink400Brush}"
-                         FontSize="10.5"
-                         VerticalAlignment="Center"
-                         TextTrimming="CharacterEllipsis" />
-            </Grid>
+            <TextBlock Text="{Binding PillSecondaryText}"
+                       Foreground="{StaticResource Ink400Brush}"
+                       FontFamily="{StaticResource MonoFont}"
+                       FontSize="10"
+                       Margin="0,2,0,0"
+                       TextTrimming="CharacterEllipsis" />
           </StackPanel>
 
           <!-- Live Ticking Duration Badge -->
@@ -175,23 +159,6 @@
             </Button>
 
             <Button Style="{StaticResource WidgetIconButton}"
-                    Command="{Binding ToggleAlwaysOnTopCommand}"
-                    ToolTip="切换窗口置顶">
-              <TextBlock Text="●" FontSize="9">
-                <TextBlock.Style>
-                  <Style TargetType="TextBlock">
-                    <Setter Property="Foreground" Value="{StaticResource Ink500Brush}" />
-                    <Style.Triggers>
-                      <DataTrigger Binding="{Binding AlwaysOnTop}" Value="True">
-                        <Setter Property="Foreground" Value="{StaticResource SkyBrush}" />
-                      </DataTrigger>
-                    </Style.Triggers>
-                  </Style>
-                </TextBlock.Style>
-              </TextBlock>
-            </Button>
-
-            <Button Style="{StaticResource WidgetIconButton}"
                     Command="{Binding OpenWebConsoleCommand}"
                     ToolTip="在浏览器打开完整 Web 控制台">
               <TextBlock Text="↗" FontSize="11" />
@@ -205,28 +172,53 @@
           </StackPanel>
         </Grid>
 
-        <!-- Persistent subtle crimson tint when latest highlighted entry failed -->
-        <Border Panel.ZIndex="0"
-                CornerRadius="11"
-                Background="#14F85149"
-                Visibility="{Binding IsPillFailed, Converter={StaticResource BoolToVis}}"
-                IsHitTestVisible="False" />
-
-        <!-- 1.2s Peripheral-Vision Flash Overlay on the Pill (ZIndex=0 behind content, declared after so ElementNames resolve) -->
+        <!-- 1.2s Peripheral-Vision Flash Overlay on the Pill (ZIndex=0 behind content) -->
         <Border x:Name="PillFlashSweep"
                 Panel.ZIndex="0"
-                CornerRadius="11"
+                CornerRadius="{Binding PillHeaderCornerRadius}"
                 Opacity="0"
                 IsHitTestVisible="False" />
         <Border x:Name="PillFlashOverlay"
                 Panel.ZIndex="0"
-                CornerRadius="11"
+                CornerRadius="{Binding PillHeaderCornerRadius}"
                 Opacity="0"
                 IsHitTestVisible="False"
                 behaviors:FlashAnimation.SweepElement="{Binding ElementName=PillFlashSweep}"
-                behaviors:FlashAnimation.IconElement="{Binding ElementName=PillLogBadgeHost}"
                 behaviors:FlashAnimation.Tone="{Binding PillFlashTone}"
                 behaviors:FlashAnimation.TriggerToken="{Binding PillFlashToken}" />
+
+        <!-- Bottom Latest-Log Edge Bar (Top Compact Bar ONLY; clipped cleanly by PillHeader's RoundedClip) -->
+        <Grid Panel.ZIndex="2" IsHitTestVisible="False">
+          <!-- Bottom Thin Horizontal Bar: Latest Audit Log State (Running=Pulsing Sky, Ok=Green, Warn=Amber, Fail=Red) -->
+          <Grid VerticalAlignment="Bottom" HorizontalAlignment="Stretch">
+            <Grid.Style>
+              <Style TargetType="Grid">
+                <Setter Property="Opacity" Value="1" />
+                <Style.Triggers>
+                  <DataTrigger Binding="{Binding PillLogIsRunning}" Value="True">
+                    <DataTrigger.EnterActions>
+                      <BeginStoryboard x:Name="BottomBarRunningPulse">
+                        <Storyboard RepeatBehavior="Forever" AutoReverse="True">
+                          <DoubleAnimation Storyboard.TargetProperty="Opacity" From="0.32" To="1.0" Duration="0:0:0.55" />
+                        </Storyboard>
+                      </BeginStoryboard>
+                    </DataTrigger.EnterActions>
+                    <DataTrigger.ExitActions>
+                      <StopStoryboard BeginStoryboardName="BottomBarRunningPulse" />
+                    </DataTrigger.ExitActions>
+                  </DataTrigger>
+                </Style.Triggers>
+              </Style>
+            </Grid.Style>
+            <Border Height="6"
+                    Margin="0,0,0,2"
+                    VerticalAlignment="Bottom"
+                    Background="{Binding PillBottomLogGlowBrush}" />
+            <Border Height="2"
+                    VerticalAlignment="Bottom"
+                    Background="{Binding PillBottomLogBrush}" />
+          </Grid>
+        </Grid>
       </Grid>
 
       <!-- =================================================================== -->

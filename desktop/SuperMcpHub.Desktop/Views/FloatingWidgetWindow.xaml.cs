@@ -41,7 +41,7 @@ public partial class FloatingWidgetWindow : Window
     public void ResetToBottomRight()
     {
         PositionAtBottomRight();
-        Win32WindowHelper.SnapAndClampToWorkArea(this, snapThreshold: 0);
+        Win32WindowHelper.SnapAndClampToWorkArea(this, snapThreshold: 0, margin: 12.0);
         _vm.SaveWindowPosition(Left, Top);
     }
 

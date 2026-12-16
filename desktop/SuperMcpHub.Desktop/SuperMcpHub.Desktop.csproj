@@ -16,8 +16,8 @@
     <ApplicationTitle>Super MCP Hub 桌面悬浮监视器</ApplicationTitle>
     <Version>0.1.0</Version>
     <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
-    <AssemblyVersion>0.1.9846.11</AssemblyVersion>
-    <FileVersion>0.1.9846.11</FileVersion>
+    <AssemblyVersion>0.1.9846.17</AssemblyVersion>
+    <FileVersion>0.1.9846.17</FileVersion>
   </PropertyGroup>
 
 </Project>

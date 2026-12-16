@@ -103,11 +103,16 @@ public static class Win32WindowHelper
     }
 
     /// <summary>
-    /// Snaps and clamps the window within the work area of whichever monitor currently hosts it
-    /// (or the nearest connected monitor if it was previously saved on a disconnected display).
-    /// Operates in physical screen pixels so multi-monitor setups and mixed-DPI layouts stay exact.
+    /// Snaps and clamps the visible card bounds (accounting for <paramref name="visualInset"/> transparent shadow padding)
+    /// within the work area of whichever monitor currently hosts the window.
+    /// Operates in physical screen pixels so multi-monitor setups and mixed-DPI layouts stay exact,
+    /// allowing the visible card to dock completely flush (margin = 0) against top/bottom/left/right screen edges.
     /// </summary>
-    public static void SnapAndClampToWorkArea(Window window, double snapThreshold = 18.0, double margin = 12.0)
+    public static void SnapAndClampToWorkArea(
+        Window window,
+        double snapThreshold = 14.0,
+        double margin = 0.0,
+        double visualInset = 10.0)
     {
         var handle = new WindowInteropHelper(window).Handle;
         if (handle == IntPtr.Zero) return;
@@ -129,39 +134,46 @@ public static class Win32WindowHelper
         var snapY = (int)Math.Round(snapThreshold * dpi.DpiScaleY);
         var marginX = (int)Math.Round(margin * dpi.DpiScaleX);
         var marginY = (int)Math.Round(margin * dpi.DpiScaleY);
+        var insetX = (int)Math.Round(visualInset * dpi.DpiScaleX);
+        var insetY = (int)Math.Round(visualInset * dpi.DpiScaleY);
 
-        var left = winRect.Left;
-        var top = winRect.Top;
+        var cardWidth = Math.Max(1, width - insetX * 2);
+        var cardHeight = Math.Max(1, height - insetY * 2);
+        var cardLeft = winRect.Left + insetX;
+        var cardTop = winRect.Top + insetY;
 
         if (snapX > 0)
         {
-            if (Math.Abs(left - (work.Left + marginX)) <= snapX)
+            if (Math.Abs(cardLeft - (work.Left + marginX)) <= snapX)
             {
-                left = work.Left + marginX;
+                cardLeft = work.Left + marginX;
             }
-            else if (Math.Abs((left + width) - (work.Right - marginX)) <= snapX)
+            else if (Math.Abs((cardLeft + cardWidth) - (work.Right - marginX)) <= snapX)
             {
-                left = work.Right - width - marginX;
+                cardLeft = work.Right - cardWidth - marginX;
             }
         }
 
         if (snapY > 0)
         {
-            if (Math.Abs(top - (work.Top + marginY)) <= snapY)
+            if (Math.Abs(cardTop - (work.Top + marginY)) <= snapY)
             {
-                top = work.Top + marginY;
+                cardTop = work.Top + marginY;
             }
-            else if (Math.Abs((top + height) - (work.Bottom - marginY)) <= snapY)
+            else if (Math.Abs((cardTop + cardHeight) - (work.Bottom - marginY)) <= snapY)
             {
-                top = work.Bottom - height - marginY;
+                cardTop = work.Bottom - cardHeight - marginY;
             }
         }
 
-        var maxLeft = Math.Max(work.Left, work.Right - width);
-        var maxTop = Math.Max(work.Top, work.Bottom - height);
+        var maxCardLeft = Math.Max(work.Left, work.Right - cardWidth);
+        var maxCardTop = Math.Max(work.Top, work.Bottom - cardHeight);
 
-        left = Math.Clamp(left, work.Left, maxLeft);
-        top = Math.Clamp(top, work.Top, maxTop);
+        cardLeft = Math.Clamp(cardLeft, work.Left, maxCardLeft);
+        cardTop = Math.Clamp(cardTop, work.Top, maxCardTop);
+
+        var left = cardLeft - insetX;
+        var top = cardTop - insetY;
 
         if (left != winRect.Left || top != winRect.Top)
         {

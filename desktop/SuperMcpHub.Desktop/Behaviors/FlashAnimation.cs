@@ -387,3 +387,107 @@ public static class SpinAnimation
         }
     }
 }
+
+/// <summary>
+/// Applies an exact per-corner rounded <see cref="StreamGeometry"/> clip to any <see cref="FrameworkElement"/>,
+/// updating automatically when the element resizes or its <see cref="CornerRadiusProperty"/> changes.
+/// </summary>
+public static class RoundedClip
+{
+    public static readonly DependencyProperty CornerRadiusProperty =
+        DependencyProperty.RegisterAttached(
+            "CornerRadius",
+            typeof(CornerRadius),
+            typeof(RoundedClip),
+            new PropertyMetadata(new CornerRadius(0), OnCornerRadiusChanged));
+
+    public static CornerRadius GetCornerRadius(DependencyObject obj) => (CornerRadius)obj.GetValue(CornerRadiusProperty);
+    public static void SetCornerRadius(DependencyObject obj, CornerRadius value) => obj.SetValue(CornerRadiusProperty, value);
+
+    private static void OnCornerRadiusChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
+    {
+        if (d is not FrameworkElement element) return;
+
+        element.SizeChanged -= OnElementSizeChanged;
+        element.Loaded -= OnElementLoaded;
+        element.SizeChanged += OnElementSizeChanged;
+        element.Loaded += OnElementLoaded;
+
+        UpdateClip(element);
+    }
+
+    private static void OnElementLoaded(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement element)
+        {
+            UpdateClip(element);
+        }
+    }
+
+    private static void OnElementSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (sender is FrameworkElement element)
+        {
+            UpdateClip(element);
+        }
+    }
+
+    private static void UpdateClip(FrameworkElement element)
+    {
+        var w = element.ActualWidth;
+        var h = element.ActualHeight;
+        if (w <= 0 || h <= 0)
+        {
+            return;
+        }
+
+        var cr = GetCornerRadius(element);
+        var maxR = Math.Min(w, h) / 2.0;
+        var tl = Math.Clamp(cr.TopLeft, 0, maxR);
+        var tr = Math.Clamp(cr.TopRight, 0, maxR);
+        var br = Math.Clamp(cr.BottomRight, 0, maxR);
+        var bl = Math.Clamp(cr.BottomLeft, 0, maxR);
+
+        if (tl == 0 && tr == 0 && br == 0 && bl == 0)
+        {
+            element.Clip = null;
+            return;
+        }
+
+        var geo = new StreamGeometry();
+        using (var ctx = geo.Open())
+        {
+            ctx.BeginFigure(new Point(tl, 0), isFilled: true, isClosed: true);
+            ctx.LineTo(new Point(w - tr, 0), isStroked: true, isSmoothJoin: false);
+
+            if (tr > 0)
+            {
+                ctx.ArcTo(new Point(w, tr), new System.Windows.Size(tr, tr), 0, false, SweepDirection.Clockwise, true, false);
+            }
+
+            ctx.LineTo(new Point(w, h - br), isStroked: true, isSmoothJoin: false);
+
+            if (br > 0)
+            {
+                ctx.ArcTo(new Point(w - br, h), new System.Windows.Size(br, br), 0, false, SweepDirection.Clockwise, true, false);
+            }
+
+            ctx.LineTo(new Point(bl, h), isStroked: true, isSmoothJoin: false);
+
+            if (bl > 0)
+            {
+                ctx.ArcTo(new Point(0, h - bl), new System.Windows.Size(bl, bl), 0, false, SweepDirection.Clockwise, true, false);
+            }
+
+            ctx.LineTo(new Point(0, tl), isStroked: true, isSmoothJoin: false);
+
+            if (tl > 0)
+            {
+                ctx.ArcTo(new Point(tl, 0), new System.Windows.Size(tl, tl), 0, false, SweepDirection.Clockwise, true, false);
+            }
+        }
+
+        geo.Freeze();
+        element.Clip = geo;
+    }
+}

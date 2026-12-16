@@ -6,6 +6,13 @@ using SuperMcpHub.Desktop.Models;
 
 namespace SuperMcpHub.Desktop.Services;
 
+public enum StreamConnectionState
+{
+    Offline,
+    Reconnecting,
+    Connected
+}
+
 public sealed class AuditStreamClient : IDisposable
 {
     private static readonly JsonSerializerOptions JsonOptions = new()
@@ -18,6 +25,7 @@ public sealed class AuditStreamClient : IDisposable
     private CancellationTokenSource? _cts;
     private Task? _streamTask;
     private string _baseUrl;
+    private bool _hasEverConnected;
     private bool _disposed;
 
     public AuditStreamClient(string baseUrl)
@@ -26,6 +34,7 @@ public sealed class AuditStreamClient : IDisposable
     }
 
     public event Action<bool, string>? ConnectionChanged;
+    public event Action<StreamConnectionState, string>? ConnectionStateChanged;
     public event Action<AuditLogDto>? AuditReceived;
     public event Action<long>? ServerClockSynced;
 
@@ -137,7 +146,8 @@ public sealed class AuditStreamClient : IDisposable
                 res.EnsureSuccessStatusCode();
 
                 backoffMs = 1000;
-                ConnectionChanged?.Invoke(true, "SSE 已连接");
+                _hasEverConnected = true;
+                NotifyConnection(StreamConnectionState.Connected, "SSE 已连接");
 
                 await using var stream = await res.Content.ReadAsStreamAsync(ct);
                 using var reader = new StreamReader(stream, Encoding.UTF8);
@@ -188,7 +198,9 @@ public sealed class AuditStreamClient : IDisposable
             }
             catch (Exception ex)
             {
-                ConnectionChanged?.Invoke(false, $"等待连接 ({ex.GetType().Name})");
+                var state = _hasEverConnected ? StreamConnectionState.Reconnecting : StreamConnectionState.Offline;
+                var label = _hasEverConnected ? "SSE 已断开，重连中…" : $"离线 ({ex.GetType().Name})";
+                NotifyConnection(state, label);
             }
 
             if (ct.IsCancellationRequested)
@@ -196,7 +208,9 @@ public sealed class AuditStreamClient : IDisposable
                 break;
             }
 
-            ConnectionChanged?.Invoke(false, "SSE 已断开，重连中…");
+            var retryState = _hasEverConnected ? StreamConnectionState.Reconnecting : StreamConnectionState.Offline;
+            var retryLabel = _hasEverConnected ? "SSE 已断开，重连中…" : "离线 · 等待本地 Hub";
+            NotifyConnection(retryState, retryLabel);
             try
             {
                 await Task.Delay(backoffMs, ct);
@@ -208,6 +222,14 @@ public sealed class AuditStreamClient : IDisposable
 
             backoffMs = Math.Min(backoffMs * 2, 5000);
         }
+
+        NotifyConnection(StreamConnectionState.Offline, "SSE 已停止");
+    }
+
+    private void NotifyConnection(StreamConnectionState state, string message)
+    {
+        ConnectionStateChanged?.Invoke(state, message);
+        ConnectionChanged?.Invoke(state == StreamConnectionState.Connected, message);
     }
 
     private void DispatchSseFrame(string? eventName, string data)

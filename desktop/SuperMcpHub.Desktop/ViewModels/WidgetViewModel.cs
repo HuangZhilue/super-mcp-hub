@@ -5,6 +5,7 @@ using System.Windows.Media;
 using System.Windows.Threading;
 using SuperMcpHub.Desktop.Models;
 using SuperMcpHub.Desktop.Services;
+using Brush = System.Windows.Media.Brush;
 using Clipboard = System.Windows.Clipboard;
 using Color = System.Windows.Media.Color;
 
@@ -20,19 +21,13 @@ public sealed class WidgetViewModel : ObservableObject, IDisposable
     private static readonly SolidColorBrush BrushRunning = Freeze(Color.FromRgb(0x38, 0xBD, 0xF8));
     private static readonly SolidColorBrush BrushWarn = Freeze(Color.FromRgb(0xE3, 0xB3, 0x41));
     private static readonly SolidColorBrush BrushDisconnected = Freeze(Color.FromRgb(0xF8, 0x51, 0x49));
-    private static readonly SolidColorBrush BrushFailGlyph = Freeze(Color.FromRgb(0xFF, 0x7B, 0x72));
-    private static readonly SolidColorBrush BrushIdleGlyph = Freeze(Color.FromRgb(0x8B, 0x94, 0x9E));
+    private static readonly SolidColorBrush BrushMutedLine = Freeze(Color.FromRgb(0x21, 0x26, 0x2D));
 
-    private static readonly SolidColorBrush BadgeBgOk = Freeze(Color.FromArgb(0x1C, 0x3F, 0xB9, 0x50));
-    private static readonly SolidColorBrush BadgeBorderOk = Freeze(Color.FromArgb(0x4A, 0x3F, 0xB9, 0x50));
-    private static readonly SolidColorBrush BadgeBgRunning = Freeze(Color.FromArgb(0x22, 0x38, 0xBD, 0xF8));
-    private static readonly SolidColorBrush BadgeBorderRunning = Freeze(Color.FromArgb(0x55, 0x38, 0xBD, 0xF8));
-    private static readonly SolidColorBrush BadgeBgWarn = Freeze(Color.FromArgb(0x20, 0xE3, 0xB3, 0x41));
-    private static readonly SolidColorBrush BadgeBorderWarn = Freeze(Color.FromArgb(0x52, 0xE3, 0xB3, 0x41));
-    private static readonly SolidColorBrush BadgeBgFail = Freeze(Color.FromArgb(0x26, 0xF8, 0x51, 0x49));
-    private static readonly SolidColorBrush BadgeBorderFail = Freeze(Color.FromArgb(0x5E, 0xF8, 0x51, 0x49));
-    private static readonly SolidColorBrush BadgeBgIdle = Freeze(Color.FromRgb(0x16, 0x1B, 0x22));
-    private static readonly SolidColorBrush BadgeBorderIdle = Freeze(Color.FromRgb(0x30, 0x36, 0x3D));
+    private static readonly LinearGradientBrush BottomGlowOk = FreezeVerticalGlow(Color.FromArgb(0x34, 0x3F, 0xB9, 0x50));
+    private static readonly LinearGradientBrush BottomGlowRunning = FreezeVerticalGlow(Color.FromArgb(0x42, 0x38, 0xBD, 0xF8));
+    private static readonly LinearGradientBrush BottomGlowWarn = FreezeVerticalGlow(Color.FromArgb(0x3A, 0xE3, 0xB3, 0x41));
+    private static readonly LinearGradientBrush BottomGlowFail = FreezeVerticalGlow(Color.FromArgb(0x44, 0xF8, 0x51, 0x49));
+    private static readonly SolidColorBrush BottomGlowIdle = Freeze(Colors.Transparent);
 
     private readonly Dispatcher _dispatcher;
     private readonly SettingsStore _settingsStore;
@@ -46,6 +41,7 @@ public sealed class WidgetViewModel : ObservableObject, IDisposable
     private WidgetSettings _settings;
     private long _serverClockOffsetMs;
     private long _highestSeenId = -1;
+    private StreamConnectionState _connectionState = StreamConnectionState.Offline;
     private bool _isConnected;
     private bool _isPaused;
     private int _pausedBufferCount;
@@ -117,6 +113,7 @@ public sealed class WidgetViewModel : ObservableObject, IDisposable
         _statusPollTimer.Tick += (_, _) => _ = RefreshStatusAsync();
 
         _streamClient.ConnectionChanged += OnConnectionChanged;
+        _streamClient.ConnectionStateChanged += OnConnectionStateChanged;
         _streamClient.AuditReceived += OnAuditReceived;
         _streamClient.ServerClockSynced += OnServerClockSynced;
         _hubProcessManager.StateChanged += OnHubProcessStateChanged;
@@ -139,6 +136,29 @@ public sealed class WidgetViewModel : ObservableObject, IDisposable
     public RelayCommand StartOrRestartHubCommand { get; }
     public RelayCommand StopHubCommand { get; }
 
+    public StreamConnectionState ConnectionState
+    {
+        get => _connectionState;
+        private set
+        {
+            if (SetProperty(ref _connectionState, value))
+            {
+                OnPropertyChanged(nameof(IsReconnecting));
+                OnPropertyChanged(nameof(IsOffline));
+                OnPropertyChanged(nameof(IsConnectionAttention));
+                OnPropertyChanged(nameof(ConnectionBrush));
+                OnPropertyChanged(nameof(ConnectionTooltip));
+                OnPropertyChanged(nameof(PillHeaderTooltip));
+                OnPropertyChanged(nameof(PillPrimaryText));
+                OnPropertyChanged(nameof(PillSecondaryText));
+            }
+        }
+    }
+
+    public bool IsReconnecting => _connectionState == StreamConnectionState.Reconnecting;
+    public bool IsOffline => _connectionState == StreamConnectionState.Offline;
+    public bool IsConnectionAttention => _connectionState != StreamConnectionState.Connected;
+
     public bool IsConnected
     {
         get => _isConnected;
@@ -147,9 +167,10 @@ public sealed class WidgetViewModel : ObservableObject, IDisposable
             if (SetProperty(ref _isConnected, value))
             {
                 OnPropertyChanged(nameof(IsDisconnected));
+                OnPropertyChanged(nameof(IsConnectionAttention));
                 OnPropertyChanged(nameof(ConnectionBrush));
                 OnPropertyChanged(nameof(ConnectionTooltip));
-                OnPropertyChanged(nameof(IsPillFailed));
+                OnPropertyChanged(nameof(PillHeaderTooltip));
                 OnPropertyChanged(nameof(PillPrimaryText));
                 OnPropertyChanged(nameof(PillSecondaryText));
                 StateChangedForTray?.Invoke();
@@ -206,11 +227,10 @@ public sealed class WidgetViewModel : ObservableObject, IDisposable
             {
                 OnPropertyChanged(nameof(HasRunning));
                 OnPropertyChanged(nameof(PillLogIsRunning));
-                OnPropertyChanged(nameof(PillLogGlyph));
-                OnPropertyChanged(nameof(PillLogForeground));
-                OnPropertyChanged(nameof(PillLogBackground));
-                OnPropertyChanged(nameof(PillLogBorderBrush));
+                OnPropertyChanged(nameof(PillBottomLogBrush));
+                OnPropertyChanged(nameof(PillBottomLogGlowBrush));
                 OnPropertyChanged(nameof(PillLogStatusTooltip));
+                OnPropertyChanged(nameof(PillHeaderTooltip));
                 OnPropertyChanged(nameof(PillPrimaryText));
                 OnPropertyChanged(nameof(PillSecondaryText));
                 OnPropertyChanged(nameof(PillDurationText));
@@ -236,6 +256,7 @@ public sealed class WidgetViewModel : ObservableObject, IDisposable
             if (SetProperty(ref _todayToolCalls, value))
             {
                 OnPropertyChanged(nameof(PillSecondaryText));
+                OnPropertyChanged(nameof(PillHeaderTooltip));
             }
         }
     }
@@ -248,6 +269,7 @@ public sealed class WidgetViewModel : ObservableObject, IDisposable
             if (SetProperty(ref _activeProfile, value))
             {
                 OnPropertyChanged(nameof(PillSecondaryText));
+                OnPropertyChanged(nameof(PillHeaderTooltip));
             }
         }
     }
@@ -281,10 +303,14 @@ public sealed class WidgetViewModel : ObservableObject, IDisposable
             if (_settings.IsExpanded == value) return;
             _settings.IsExpanded = value;
             OnPropertyChanged();
+            OnPropertyChanged(nameof(PillHeaderCornerRadius));
             SaveSettings();
             StateChangedForTray?.Invoke();
         }
     }
+
+    public CornerRadius PillHeaderCornerRadius =>
+        IsExpanded ? new CornerRadius(11, 11, 0, 0) : new CornerRadius(11);
 
     public bool AlwaysOnTop
     {
@@ -350,70 +376,47 @@ public sealed class WidgetViewModel : ObservableObject, IDisposable
         private set => SetProperty(ref _pillFlashTone, value);
     }
 
-    public SolidColorBrush ConnectionBrush => IsConnected ? BrushConnected : BrushDisconnected;
+    public SolidColorBrush ConnectionBrush => _connectionState switch
+    {
+        StreamConnectionState.Connected => BrushConnected,
+        StreamConnectionState.Reconnecting => BrushWarn,
+        _ => BrushDisconnected
+    };
 
     public string ConnectionTooltip => $"{ConnectionLabel} ({_settings.AdminBaseUrl})";
+
+    public string PillHeaderTooltip => $"通道：{ConnectionTooltip}\n日志：{PillLogStatusTooltip}\n今日：{ActiveProfile} · {TodayToolCalls} 次调用";
 
     public AuditLogItemViewModel? HighlightedEntry =>
         Entries.FirstOrDefault(e => e.IsRunning) ?? Entries.FirstOrDefault();
 
     public bool PillLogIsRunning => HighlightedEntry?.IsRunning == true;
 
-    public string PillLogGlyph
+    public SolidColorBrush PillBottomLogBrush
     {
         get
         {
             var current = HighlightedEntry;
-            if (current is null) return "•";
-            if (current.IsRunning) return "◌";
-            if (current.IsFailed || string.Equals(current.Level, "error", StringComparison.OrdinalIgnoreCase)) return "✕";
-            if (string.Equals(current.Level, "warn", StringComparison.OrdinalIgnoreCase)) return "!";
-            return "✓";
-        }
-    }
-
-    public SolidColorBrush PillLogForeground
-    {
-        get
-        {
-            var current = HighlightedEntry;
-            if (current is null) return BrushIdleGlyph;
+            if (current is null) return BrushMutedLine;
             if (current.IsRunning) return BrushRunning;
-            if (current.IsFailed || string.Equals(current.Level, "error", StringComparison.OrdinalIgnoreCase)) return BrushFailGlyph;
+            if (current.IsFailed || string.Equals(current.Level, "error", StringComparison.OrdinalIgnoreCase)) return BrushDisconnected;
             if (string.Equals(current.Level, "warn", StringComparison.OrdinalIgnoreCase)) return BrushWarn;
             return BrushConnected;
         }
     }
 
-    public SolidColorBrush PillLogBackground
+    public Brush PillBottomLogGlowBrush
     {
         get
         {
             var current = HighlightedEntry;
-            if (current is null) return BadgeBgIdle;
-            if (current.IsRunning) return BadgeBgRunning;
-            if (current.IsFailed || string.Equals(current.Level, "error", StringComparison.OrdinalIgnoreCase)) return BadgeBgFail;
-            if (string.Equals(current.Level, "warn", StringComparison.OrdinalIgnoreCase)) return BadgeBgWarn;
-            return BadgeBgOk;
+            if (current is null) return BottomGlowIdle;
+            if (current.IsRunning) return BottomGlowRunning;
+            if (current.IsFailed || string.Equals(current.Level, "error", StringComparison.OrdinalIgnoreCase)) return BottomGlowFail;
+            if (string.Equals(current.Level, "warn", StringComparison.OrdinalIgnoreCase)) return BottomGlowWarn;
+            return BottomGlowOk;
         }
     }
-
-    public SolidColorBrush PillLogBorderBrush
-    {
-        get
-        {
-            var current = HighlightedEntry;
-            if (current is null) return BadgeBorderIdle;
-            if (current.IsRunning) return BadgeBorderRunning;
-            if (current.IsFailed || string.Equals(current.Level, "error", StringComparison.OrdinalIgnoreCase)) return BadgeBorderFail;
-            if (string.Equals(current.Level, "warn", StringComparison.OrdinalIgnoreCase)) return BadgeBorderWarn;
-            return BadgeBorderOk;
-        }
-    }
-
-    public bool IsPillFailed =>
-        HighlightedEntry is { } current &&
-        (current.IsFailed || string.Equals(current.Level, "error", StringComparison.OrdinalIgnoreCase));
 
     public string PillLogStatusTooltip
     {
@@ -435,15 +438,10 @@ public sealed class WidgetViewModel : ObservableObject, IDisposable
     {
         get
         {
-            if (!IsConnected)
-            {
-                return "Super MCP Hub · 等待连接";
-            }
-
             var current = HighlightedEntry;
             if (current is null)
             {
-                return "Super MCP Hub · 实时监视中";
+                return IsConnected ? "Super MCP Hub · 实时监视中" : "Super MCP Hub · 等待连接";
             }
 
             return current.IsRunning
@@ -456,12 +454,22 @@ public sealed class WidgetViewModel : ObservableObject, IDisposable
     {
         get
         {
-            if (!IsConnected)
+            var current = HighlightedEntry;
+
+            if (_connectionState == StreamConnectionState.Reconnecting)
             {
-                return _settings.AdminBaseUrl;
+                return current is not null
+                    ? $"重连中 · {current.DisplayTime} · {current.DisplayMeta}"
+                    : $"重连中 · {_settings.AdminBaseUrl}";
             }
 
-            var current = HighlightedEntry;
+            if (!IsConnected)
+            {
+                return current is not null
+                    ? $"离线 · {current.DisplayTime} · {current.DisplayMeta}"
+                    : $"离线 · {_settings.AdminBaseUrl}";
+            }
+
             if (current is null)
             {
                 return $"{ActiveProfile} · 今日 {TodayToolCalls} 次调用";
@@ -469,10 +477,10 @@ public sealed class WidgetViewModel : ObservableObject, IDisposable
 
             if (current.IsRunning)
             {
-                return $"#{current.DisplayId} · {current.DisplayMeta} · 执行中";
+                return $"{current.DisplayTime} · {current.DisplayMeta} · 执行中";
             }
 
-            return $"#{current.DisplayId} · {ActiveProfile} · 今日 {TodayToolCalls}";
+            return $"{current.DisplayTime} · {current.DisplayMeta}";
         }
     }
 
@@ -663,6 +671,15 @@ public sealed class WidgetViewModel : ObservableObject, IDisposable
     private long NowServerEpochMs() =>
         DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + Interlocked.Read(ref _serverClockOffsetMs);
 
+    private void OnConnectionStateChanged(StreamConnectionState state, string message)
+    {
+        _dispatcher.BeginInvoke(() =>
+        {
+            ConnectionState = state;
+            ConnectionLabel = message;
+        });
+    }
+
     private void OnConnectionChanged(bool connected, string message)
     {
         _dispatcher.BeginInvoke(() =>
@@ -829,13 +846,11 @@ public sealed class WidgetViewModel : ObservableObject, IDisposable
     {
         OnPropertyChanged(nameof(HighlightedEntry));
         OnPropertyChanged(nameof(PillLogIsRunning));
-        OnPropertyChanged(nameof(PillLogGlyph));
-        OnPropertyChanged(nameof(PillLogForeground));
-        OnPropertyChanged(nameof(PillLogBackground));
-        OnPropertyChanged(nameof(PillLogBorderBrush));
-        OnPropertyChanged(nameof(IsPillFailed));
+        OnPropertyChanged(nameof(PillBottomLogBrush));
+        OnPropertyChanged(nameof(PillBottomLogGlowBrush));
         OnPropertyChanged(nameof(PillLogStatusTooltip));
         OnPropertyChanged(nameof(ConnectionTooltip));
+        OnPropertyChanged(nameof(PillHeaderTooltip));
         OnPropertyChanged(nameof(PillPrimaryText));
         OnPropertyChanged(nameof(PillSecondaryText));
         OnPropertyChanged(nameof(PillDurationText));
@@ -852,6 +867,13 @@ public sealed class WidgetViewModel : ObservableObject, IDisposable
         return brush;
     }
 
+    private static LinearGradientBrush FreezeVerticalGlow(Color bottomColor)
+    {
+        var brush = new LinearGradientBrush(Colors.Transparent, bottomColor, new System.Windows.Point(0.5, 0), new System.Windows.Point(0.5, 1));
+        brush.Freeze();
+        return brush;
+    }
+
     public void Dispose()
     {
         if (_disposed) return;
@@ -859,6 +881,7 @@ public sealed class WidgetViewModel : ObservableObject, IDisposable
         _liveClockTimer.Stop();
         _statusPollTimer.Stop();
         _streamClient.ConnectionChanged -= OnConnectionChanged;
+        _streamClient.ConnectionStateChanged -= OnConnectionStateChanged;
         _streamClient.AuditReceived -= OnAuditReceived;
         _streamClient.ServerClockSynced -= OnServerClockSynced;
         _hubProcessManager.StateChanged -= OnHubProcessStateChanged;
