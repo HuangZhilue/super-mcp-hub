@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net11.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <!-- WPF requires PerMonitorV2 in app.manifest (WinForms ApplicationConfiguration is not invoked by WPF App.xaml) -->
+    <NoWarn>$(NoWarn);WFO0003</NoWarn>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>SuperMcpHub.Desktop</AssemblyName>
+    <RootNamespace>SuperMcpHub.Desktop</RootNamespace>
+    <ApplicationTitle>Super MCP Hub 桌面悬浮监视器</ApplicationTitle>
+    <Version>0.1.0</Version>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <AssemblyVersion>0.1.9846.11</AssemblyVersion>
+    <FileVersion>0.1.9846.11</FileVersion>
+  </PropertyGroup>
+
+</Project>

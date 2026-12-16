@@ -34,3 +34,11 @@ Desktop.ini
 # Test / coverage artifacts
 coverage/
 .vitest/
+
+# .NET / WPF desktop client artifacts
+desktop/**/bin/
+desktop/**/obj/
+desktop/**/publish/
+.vs/
+*.user
+*.suo

@@ -1,0 +1,548 @@
+<Window x:Class="SuperMcpHub.Desktop.Views.FloatingWidgetWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:behaviors="clr-namespace:SuperMcpHub.Desktop.Behaviors"
+        Title="Super MCP Hub"
+        Width="400"
+        SizeToContent="Height"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        ResizeMode="NoResize"
+        ShowInTaskbar="False"
+        Topmost="{Binding AlwaysOnTop}"
+        Opacity="{Binding WindowOpacity}"
+        UseLayoutRounding="True"
+        SnapsToDevicePixels="True"
+        TextOptions.TextFormattingMode="Display"
+        TextOptions.TextRenderingMode="ClearType"
+        FontFamily="{StaticResource UiFont}">
+
+  <Grid Margin="10">
+    <!-- Separate shadow plate so DropShadowEffect never rasterizes or blurs child text -->
+    <Border CornerRadius="12"
+            Background="#11161D"
+            IsHitTestVisible="False">
+      <Border.Effect>
+        <DropShadowEffect BlurRadius="16" ShadowDepth="4" Direction="270" Opacity="0.6" Color="#000000" />
+      </Border.Effect>
+    </Border>
+
+    <Border x:Name="RootCard"
+            CornerRadius="12"
+            Background="#11161D"
+            BorderBrush="#30363D"
+            BorderThickness="1"
+            RenderOptions.ClearTypeHint="Enabled">
+
+      <StackPanel>
+      <!-- =================================================================== -->
+      <!-- 1. Compact Floating Pill Header (always visible)                    -->
+      <!-- =================================================================== -->
+      <Grid x:Name="PillHeader"
+            Height="48"
+            ClipToBounds="True"
+            Background="Transparent"
+            MouseLeftButtonDown="PillHeader_MouseLeftButtonDown"
+            MouseMove="PillHeader_MouseMove"
+            MouseLeftButtonUp="PillHeader_MouseLeftButtonUp">
+
+        <Grid Margin="12,0,8,0" Panel.ZIndex="1">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="Auto" />
+            <ColumnDefinition Width="*" />
+            <ColumnDefinition Width="Auto" />
+            <ColumnDefinition Width="Auto" />
+          </Grid.ColumnDefinitions>
+
+          <!-- Latest / Running Audit Log Status Badge (matches row status icons 1:1) -->
+          <Border x:Name="PillLogBadgeHost"
+                  Grid.Column="0"
+                  Width="24"
+                  Height="24"
+                  Margin="0,0,9,0"
+                  VerticalAlignment="Center"
+                  CornerRadius="7"
+                  Background="{Binding PillLogBackground}"
+                  BorderBrush="{Binding PillLogBorderBrush}"
+                  BorderThickness="1"
+                  RenderTransformOrigin="0.5,0.5"
+                  ToolTip="{Binding PillLogStatusTooltip}">
+            <TextBlock Text="{Binding PillLogGlyph}"
+                       Foreground="{Binding PillLogForeground}"
+                       FontSize="12.5"
+                       FontWeight="Bold"
+                       HorizontalAlignment="Center"
+                       VerticalAlignment="Center"
+                       RenderTransformOrigin="0.5,0.5"
+                       behaviors:SpinAnimation.IsSpinning="{Binding PillLogIsRunning}" />
+          </Border>
+
+          <!-- Ticker: Current Running / Latest Tool & Metadata + Dedicated SSE Connection Dot -->
+          <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,8,0">
+            <TextBlock Text="{Binding PillPrimaryText}"
+                       Foreground="{StaticResource Ink100Brush}"
+                       FontFamily="{StaticResource MonoFont}"
+                       FontSize="12"
+                       FontWeight="SemiBold"
+                       TextTrimming="CharacterEllipsis" />
+            <Grid Margin="0,2,0,0">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+              </Grid.ColumnDefinitions>
+
+              <!-- Dedicated SSE Channel Health Dot (independent from log pass/fail) -->
+              <Grid Grid.Column="0"
+                    Width="10"
+                    Height="10"
+                    Margin="0,0,5,0"
+                    VerticalAlignment="Center"
+                    Background="Transparent"
+                    ToolTip="{Binding ConnectionTooltip}">
+                <Ellipse Width="10"
+                         Height="10"
+                         Fill="{Binding ConnectionBrush}"
+                         Opacity="0.22">
+                  <Ellipse.Style>
+                    <Style TargetType="Ellipse">
+                      <Style.Triggers>
+                        <DataTrigger Binding="{Binding IsDisconnected}" Value="True">
+                          <DataTrigger.EnterActions>
+                            <BeginStoryboard x:Name="DisconnectPulse">
+                              <Storyboard RepeatBehavior="Forever" AutoReverse="True">
+                                <DoubleAnimation Storyboard.TargetProperty="Opacity" From="0.15" To="0.6" Duration="0:0:0.75" />
+                              </Storyboard>
+                            </BeginStoryboard>
+                          </DataTrigger.EnterActions>
+                          <DataTrigger.ExitActions>
+                            <StopStoryboard BeginStoryboardName="DisconnectPulse" />
+                          </DataTrigger.ExitActions>
+                        </DataTrigger>
+                      </Style.Triggers>
+                    </Style>
+                  </Ellipse.Style>
+                </Ellipse>
+                <Ellipse Width="5.5" Height="5.5" Fill="{Binding ConnectionBrush}" />
+              </Grid>
+
+              <TextBlock Grid.Column="1"
+                         Text="离线 · "
+                         Foreground="{StaticResource BadBrush}"
+                         FontSize="10.5"
+                         FontWeight="SemiBold"
+                         VerticalAlignment="Center"
+                         Visibility="{Binding IsDisconnected, Converter={StaticResource BoolToVis}}"
+                         ToolTip="{Binding ConnectionTooltip}" />
+
+              <TextBlock Grid.Column="2"
+                         Text="{Binding PillSecondaryText}"
+                         Foreground="{StaticResource Ink400Brush}"
+                         FontSize="10.5"
+                         VerticalAlignment="Center"
+                         TextTrimming="CharacterEllipsis" />
+            </Grid>
+          </StackPanel>
+
+          <!-- Live Ticking Duration Badge -->
+          <TextBlock Grid.Column="2"
+                     Text="{Binding PillDurationText}"
+                     Foreground="{Binding PillDurationBrush}"
+                     FontFamily="{StaticResource MonoFont}"
+                     FontSize="11.5"
+                     FontWeight="SemiBold"
+                     VerticalAlignment="Center"
+                     Margin="0,0,8,0" />
+
+          <!-- Quick Action Buttons -->
+          <StackPanel Grid.Column="3" Orientation="Horizontal" VerticalAlignment="Center">
+            <Button Style="{StaticResource WidgetIconButton}"
+                    Command="{Binding ToggleExpandCommand}"
+                    ToolTip="展开 / 收起实时日志流（也可双击顶栏）">
+              <TextBlock FontSize="11" FontWeight="Bold">
+                <TextBlock.Style>
+                  <Style TargetType="TextBlock">
+                    <Setter Property="Text" Value="▾" />
+                    <Style.Triggers>
+                      <DataTrigger Binding="{Binding IsExpanded}" Value="True">
+                        <Setter Property="Text" Value="▴" />
+                      </DataTrigger>
+                    </Style.Triggers>
+                  </Style>
+                </TextBlock.Style>
+              </TextBlock>
+            </Button>
+
+            <Button Style="{StaticResource WidgetIconButton}"
+                    Command="{Binding ToggleAlwaysOnTopCommand}"
+                    ToolTip="切换窗口置顶">
+              <TextBlock Text="●" FontSize="9">
+                <TextBlock.Style>
+                  <Style TargetType="TextBlock">
+                    <Setter Property="Foreground" Value="{StaticResource Ink500Brush}" />
+                    <Style.Triggers>
+                      <DataTrigger Binding="{Binding AlwaysOnTop}" Value="True">
+                        <Setter Property="Foreground" Value="{StaticResource SkyBrush}" />
+                      </DataTrigger>
+                    </Style.Triggers>
+                  </Style>
+                </TextBlock.Style>
+              </TextBlock>
+            </Button>
+
+            <Button Style="{StaticResource WidgetIconButton}"
+                    Command="{Binding OpenWebConsoleCommand}"
+                    ToolTip="在浏览器打开完整 Web 控制台">
+              <TextBlock Text="↗" FontSize="11" />
+            </Button>
+
+            <Button Style="{StaticResource WidgetIconButton}"
+                    Command="{Binding MinimizeToTrayCommand}"
+                    ToolTip="隐藏到系统托盘">
+              <TextBlock Text="—" FontSize="10" />
+            </Button>
+          </StackPanel>
+        </Grid>
+
+        <!-- Persistent subtle crimson tint when latest highlighted entry failed -->
+        <Border Panel.ZIndex="0"
+                CornerRadius="11"
+                Background="#14F85149"
+                Visibility="{Binding IsPillFailed, Converter={StaticResource BoolToVis}}"
+                IsHitTestVisible="False" />
+
+        <!-- 1.2s Peripheral-Vision Flash Overlay on the Pill (ZIndex=0 behind content, declared after so ElementNames resolve) -->
+        <Border x:Name="PillFlashSweep"
+                Panel.ZIndex="0"
+                CornerRadius="11"
+                Opacity="0"
+                IsHitTestVisible="False" />
+        <Border x:Name="PillFlashOverlay"
+                Panel.ZIndex="0"
+                CornerRadius="11"
+                Opacity="0"
+                IsHitTestVisible="False"
+                behaviors:FlashAnimation.SweepElement="{Binding ElementName=PillFlashSweep}"
+                behaviors:FlashAnimation.IconElement="{Binding ElementName=PillLogBadgeHost}"
+                behaviors:FlashAnimation.Tone="{Binding PillFlashTone}"
+                behaviors:FlashAnimation.TriggerToken="{Binding PillFlashToken}" />
+      </Grid>
+
+      <!-- =================================================================== -->
+      <!-- 2. Expandable Mini Live Audit Log Drawer                            -->
+      <!-- =================================================================== -->
+      <Border BorderBrush="#21262D"
+              BorderThickness="0,1,0,0"
+              Visibility="{Binding IsExpanded, Converter={StaticResource BoolToVis}}">
+        <StackPanel>
+          <!-- Mini Toolbar -->
+          <Grid Background="#161B22" Height="30">
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="*" />
+              <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+
+            <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="10,0,0,0">
+              <TextBlock Text="{Binding ConnectionLabel}"
+                         FontSize="10.5"
+                         Foreground="{Binding ConnectionBrush}"
+                         VerticalAlignment="Center" />
+              <TextBlock Text=" · " Foreground="{StaticResource Ink500Brush}" FontSize="10.5" VerticalAlignment="Center" />
+              <TextBlock Text="{Binding RunningCount, StringFormat={}{0} 进行中}"
+                         FontSize="10.5"
+                         Foreground="{StaticResource SkyBrush}"
+                         FontWeight="SemiBold"
+                         Visibility="{Binding HasRunning, Converter={StaticResource BoolToVis}}"
+                         VerticalAlignment="Center"
+                         Margin="0,0,6,0" />
+              <TextBlock Text="{Binding Entries.Count, StringFormat={}{0} 条}"
+                         FontSize="10.5"
+                         Foreground="{StaticResource Ink400Brush}"
+                         VerticalAlignment="Center" />
+            </StackPanel>
+
+            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,8,0">
+              <Button Style="{StaticResource DarkButton}"
+                      Content="{Binding PauseButtonText}"
+                      Command="{Binding TogglePauseCommand}"
+                      Padding="6,2"
+                      FontSize="10.5"
+                      Margin="0,0,4,0" />
+              <Button Style="{StaticResource WidgetIconButton}"
+                      Command="{Binding ReloadHistoryCommand}"
+                      ToolTip="重载历史">
+                <TextBlock Text="↻" FontSize="12" />
+              </Button>
+              <Button Style="{StaticResource WidgetIconButton}"
+                      Command="{Binding ClearViewCommand}"
+                      ToolTip="清理当前显示（不删库）">
+                <TextBlock Text="⌫" FontSize="11" />
+              </Button>
+              <Button Style="{StaticResource WidgetIconButton}"
+                      Command="{Binding OpenSettingsCommand}"
+                      ToolTip="设置与本地 Hub 服务控制">
+                <TextBlock Text="⚙" FontSize="12" />
+              </Button>
+            </StackPanel>
+          </Grid>
+
+          <!-- Live Audit Stream List -->
+          <ScrollViewer MaxHeight="296"
+                        VerticalScrollBarVisibility="Auto"
+                        HorizontalScrollBarVisibility="Disabled"
+                        Background="#0D1117">
+            <ScrollViewer.Resources>
+              <Style TargetType="ScrollBar" BasedOn="{StaticResource SlimScrollBar}" />
+            </ScrollViewer.Resources>
+
+            <Grid>
+              <ItemsControl ItemsSource="{Binding Entries}">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate>
+                    <Border x:Name="RowItemRoot" BorderBrush="#1C2128" BorderThickness="0,0,0,1" ClipToBounds="True">
+                      <StackPanel>
+                        <!-- Row Header (Clickable to expand details) -->
+                        <Grid Background="Transparent" Cursor="Hand">
+                          <Grid.InputBindings>
+                            <MouseBinding MouseAction="LeftClick"
+                                          Command="{Binding DataContext.ToggleEntryExpandCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                          CommandParameter="{Binding}" />
+                          </Grid.InputBindings>
+
+                          <!-- Running subtle tint + 2px left blue accent -->
+                          <Border Panel.ZIndex="0"
+                                  Background="#1038BDF8"
+                                  BorderBrush="#B838BDF8"
+                                  BorderThickness="2,0,0,0"
+                                  Visibility="{Binding IsRunning, Converter={StaticResource BoolToVis}}"
+                                  IsHitTestVisible="False" />
+
+                          <!-- Failed subtle crimson tint -->
+                          <Border Panel.ZIndex="0"
+                                  Background="#0DF85149"
+                                  Visibility="{Binding IsFailed, Converter={StaticResource BoolToVis}}"
+                                  IsHitTestVisible="False" />
+
+                          <Grid Margin="10,6,10,6" Panel.ZIndex="1">
+                            <Grid.ColumnDefinitions>
+                              <ColumnDefinition Width="16" />
+                              <ColumnDefinition Width="42" />
+                              <ColumnDefinition Width="*" />
+                              <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+
+                            <!-- Status Icon (outer Grid handles 900ms scale pop; inner TextBlock handles rotation cleanly) -->
+                            <Grid x:Name="RowStatusIconHost"
+                                  Grid.Column="0"
+                                  HorizontalAlignment="Center"
+                                  VerticalAlignment="Center"
+                                  RenderTransformOrigin="0.5,0.5">
+                              <TextBlock Text="{Binding StatusGlyph}"
+                                         Foreground="{Binding StatusBrush}"
+                                         FontSize="12"
+                                         FontWeight="Bold"
+                                         HorizontalAlignment="Center"
+                                         VerticalAlignment="Center"
+                                         RenderTransformOrigin="0.5,0.5"
+                                         ToolTip="{Binding StatusTooltip}"
+                                         behaviors:SpinAnimation.IsSpinning="{Binding IsRunning}" />
+                            </Grid>
+
+                            <!-- Event ID -->
+                            <TextBlock x:Name="RowIdText"
+                                       Grid.Column="1"
+                                       Text="{Binding DisplayId}"
+                                       Foreground="{StaticResource AccentBrush}"
+                                       FontFamily="{StaticResource MonoFont}"
+                                       FontSize="11"
+                                       FontWeight="SemiBold"
+                                       VerticalAlignment="Center" />
+
+                            <!-- Tool Name + Time & Meta -->
+                            <StackPanel Grid.Column="2" VerticalAlignment="Center" Margin="2,0,8,0">
+                              <TextBlock Text="{Binding DisplayTool}"
+                                         Foreground="{StaticResource Ink100Brush}"
+                                         FontFamily="{StaticResource MonoFont}"
+                                         FontSize="11.5"
+                                         FontWeight="Medium"
+                                         TextTrimming="CharacterEllipsis" />
+                              <StackPanel Orientation="Horizontal" Margin="0,1,0,0">
+                                <TextBlock Text="{Binding DisplayTime}"
+                                           Foreground="{StaticResource Ink400Brush}"
+                                           FontFamily="{StaticResource MonoFont}"
+                                           FontSize="10" />
+                                <TextBlock Text=" · " Foreground="{StaticResource Ink500Brush}" FontSize="10" />
+                                <TextBlock Text="{Binding DisplayMeta}"
+                                           Foreground="{StaticResource Ink400Brush}"
+                                           FontFamily="{StaticResource MonoFont}"
+                                           FontSize="10"
+                                           TextTrimming="CharacterEllipsis" />
+                              </StackPanel>
+                            </StackPanel>
+
+                            <!-- Live Ticking / Final Duration -->
+                            <TextBlock Grid.Column="3"
+                                       Text="{Binding DurationText}"
+                                       Foreground="{Binding DurationBrush}"
+                                       FontFamily="{StaticResource MonoFont}"
+                                       FontSize="11"
+                                       FontWeight="SemiBold"
+                                       VerticalAlignment="Center" />
+                          </Grid>
+
+                          <!-- 1.2s Per-Row Peripheral Flash + Top 1px Edge + Diagonal Sweep + Micro-animations -->
+                          <Border x:Name="RowFlashSweep"
+                                  Panel.ZIndex="0"
+                                  Opacity="0"
+                                  IsHitTestVisible="False" />
+                          <Border x:Name="RowFlashOverlay"
+                                  Panel.ZIndex="0"
+                                  Opacity="0"
+                                  IsHitTestVisible="False"
+                                  behaviors:FlashAnimation.SweepElement="{Binding ElementName=RowFlashSweep}"
+                                  behaviors:FlashAnimation.SlideInElement="{Binding ElementName=RowItemRoot}"
+                                  behaviors:FlashAnimation.SlideIn="{Binding FlashSlideIn}"
+                                  behaviors:FlashAnimation.IconElement="{Binding ElementName=RowStatusIconHost}"
+                                  behaviors:FlashAnimation.IdElement="{Binding ElementName=RowIdText}"
+                                  behaviors:FlashAnimation.Tone="{Binding FlashTone}"
+                                  behaviors:FlashAnimation.TriggerToken="{Binding FlashToken}" />
+                        </Grid>
+
+                        <!-- Expandable Inline Detail Card -->
+                        <Border Background="#090D13"
+                                BorderBrush="#21262D"
+                                BorderThickness="0,1,0,0"
+                                Padding="12,8"
+                                Visibility="{Binding IsExpanded, Converter={StaticResource BoolToVis}}">
+                          <StackPanel>
+                            <!-- Running banner -->
+                            <Border Background="#1438BDF8"
+                                    BorderBrush="#4D38BDF8"
+                                    BorderThickness="1"
+                                    CornerRadius="6"
+                                    Padding="8,5"
+                                    Margin="0,0,0,6"
+                                    Visibility="{Binding ShowPendingBanner, Converter={StaticResource BoolToVis}}">
+                              <TextBlock Text="{Binding DurationText, StringFormat=正在执行中，等待返回结果… 已耗时 {0}}"
+                                         Foreground="{StaticResource SkyBrush}"
+                                         FontSize="10.5" />
+                            </Border>
+
+                            <!-- Error -->
+                            <Border Background="#1AF85149"
+                                    BorderBrush="#55F85149"
+                                    BorderThickness="1"
+                                    CornerRadius="6"
+                                    Padding="8,5"
+                                    Margin="0,0,0,6"
+                                    Visibility="{Binding HasError, Converter={StaticResource BoolToVis}}">
+                              <TextBlock Text="{Binding ErrorText}"
+                                         Foreground="{StaticResource BadBrush}"
+                                         FontFamily="{StaticResource MonoFont}"
+                                         FontSize="10.5"
+                                         TextWrapping="Wrap" />
+                            </Border>
+
+                            <!-- Result Summary -->
+                            <StackPanel Margin="0,0,0,6"
+                                        Visibility="{Binding HasSummary, Converter={StaticResource BoolToVis}}">
+                              <Grid Margin="0,0,0,3">
+                                <TextBlock Text="结果摘要" Foreground="{StaticResource Ink300Brush}" FontSize="10" FontWeight="SemiBold" />
+                                <Button HorizontalAlignment="Right"
+                                        Style="{StaticResource DarkButton}"
+                                        Content="复制"
+                                        Padding="5,1"
+                                        FontSize="9.5"
+                                        Command="{Binding DataContext.CopyTextCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                        CommandParameter="{Binding ResultSummary}" />
+                              </Grid>
+                              <Border Background="#0D1117" BorderBrush="#21262D" BorderThickness="1" CornerRadius="5" Padding="6,4">
+                                <TextBlock Text="{Binding ResultSummary}"
+                                           Foreground="{StaticResource Ink200Brush}"
+                                           FontFamily="{StaticResource MonoFont}"
+                                           FontSize="10.5"
+                                           TextWrapping="Wrap"
+                                           MaxHeight="90" />
+                              </Border>
+                            </StackPanel>
+
+                            <!-- Redacted Args -->
+                            <StackPanel Visibility="{Binding HasArgs, Converter={StaticResource BoolToVis}}">
+                              <Grid Margin="0,0,0,3">
+                                <TextBlock Text="脱敏参数" Foreground="{StaticResource Ink300Brush}" FontSize="10" FontWeight="SemiBold" />
+                                <Button HorizontalAlignment="Right"
+                                        Style="{StaticResource DarkButton}"
+                                        Content="复制"
+                                        Padding="5,1"
+                                        FontSize="9.5"
+                                        Command="{Binding DataContext.CopyTextCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                        CommandParameter="{Binding FormattedArgs}" />
+                              </Grid>
+                              <Border Background="#0D1117" BorderBrush="#21262D" BorderThickness="1" CornerRadius="5" Padding="6,4">
+                                <TextBlock Text="{Binding FormattedArgs}"
+                                           Foreground="{StaticResource Ink300Brush}"
+                                           FontFamily="{StaticResource MonoFont}"
+                                           FontSize="10"
+                                           TextWrapping="Wrap"
+                                           MaxHeight="110" />
+                              </Border>
+                            </StackPanel>
+                          </StackPanel>
+                        </Border>
+                      </StackPanel>
+                    </Border>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+
+              <!-- Empty Placeholder -->
+              <TextBlock Text="暂无审计记录，调用任意 MCP 工具后将在此实时跳动。"
+                         Foreground="{StaticResource Ink400Brush}"
+                         FontSize="11"
+                         HorizontalAlignment="Center"
+                         VerticalAlignment="Center"
+                         Margin="16,24">
+                <TextBlock.Style>
+                  <Style TargetType="TextBlock">
+                    <Setter Property="Visibility" Value="Collapsed" />
+                    <Style.Triggers>
+                      <DataTrigger Binding="{Binding Entries.Count}" Value="0">
+                        <Setter Property="Visibility" Value="Visible" />
+                      </DataTrigger>
+                    </Style.Triggers>
+                  </Style>
+                </TextBlock.Style>
+              </TextBlock>
+            </Grid>
+          </ScrollViewer>
+
+          <!-- Footer Status Strip -->
+          <Border Background="#11161D" CornerRadius="0,0,11,11" Height="24">
+            <Grid>
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+              </Grid.ColumnDefinitions>
+              <TextBlock Grid.Column="0"
+                         Text="{Binding HubHostStatus}"
+                         Foreground="{StaticResource Ink400Brush}"
+                         FontSize="10"
+                         VerticalAlignment="Center"
+                         Margin="10,0,8,0"
+                         TextTrimming="CharacterEllipsis" />
+              <TextBlock Grid.Column="1"
+                         Text="Super MCP Hub · WPF (.NET 11)"
+                         Foreground="{StaticResource Ink500Brush}"
+                         FontFamily="{StaticResource MonoFont}"
+                         FontSize="9.5"
+                         VerticalAlignment="Center"
+                         Margin="0,0,10,0" />
+            </Grid>
+          </Border>
+        </StackPanel>
+      </Border>
+    </StackPanel>
+  </Border>
+  </Grid>
+</Window>
