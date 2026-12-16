@@ -390,11 +390,18 @@ onMounted(async () => {
               :key="entry.id ?? `${entry.ts}-${entry.event}`"
               class="flex items-center gap-2 px-4 py-1.5 text-2xs"
             >
-              <StatusIcon :status="entry.ok ? 'pass' : 'fail'" :size="11" class="shrink-0" />
+              <StatusIcon
+                :status="entry.status === 'running' ? 'running' : entry.ok ? 'pass' : 'fail'"
+                :size="11"
+                class="shrink-0"
+              />
               <span class="mono text-ink-500">{{ formatTime(entry.ts) }}</span>
               <span class="truncate font-medium text-ink-200">{{ entry.toolName ?? entry.event }}</span>
-              <span class="ml-auto shrink-0 tabular-nums text-ink-500">
-                {{ entry.durationMs !== null ? `${entry.durationMs}ms` : '' }}
+              <span
+                class="ml-auto shrink-0 tabular-nums"
+                :class="entry.status === 'running' ? 'text-sky-400' : 'text-ink-500'"
+              >
+                {{ entry.status === 'running' ? '执行中…' : entry.durationMs !== null ? `${entry.durationMs}ms` : '' }}
               </span>
             </li>
           </ul>

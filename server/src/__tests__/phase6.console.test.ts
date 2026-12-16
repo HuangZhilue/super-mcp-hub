@@ -236,6 +236,76 @@ describe('Phase 6 — console admin API surface', () => {
     expect(history.body.entries[0].event).toBe('test.entry');
   });
 
+  it('tracks in-progress audit logs from start to finish in place with lifecycle stream events', async () => {
+    const hub = buildHub({ root: makeTempDir('audit-lifecycle') });
+    const streamEvents: Array<{ id?: number; status?: string; durationMs: number | null; ok: boolean }> = [];
+    const completedEvents: Array<{ id?: number; status?: string }> = [];
+
+    const unsubStream = hub.auditService.onAuditStream((entry) => {
+      streamEvents.push({
+        ...(entry.id !== undefined ? { id: entry.id } : {}),
+        ...(entry.status !== undefined ? { status: entry.status } : {}),
+        durationMs: entry.durationMs,
+        ok: entry.ok,
+      });
+    });
+    const unsubCompleted = hub.auditService.onAudit((entry) => {
+      completedEvents.push({
+        ...(entry.id !== undefined ? { id: entry.id } : {}),
+        ...(entry.status !== undefined ? { status: entry.status } : {}),
+      });
+    });
+
+    try {
+      const started = hub.auditService.start({
+        event: 'tools/call',
+        toolName: 'exec_start',
+        profile: 'coding',
+        args: { command: 'npm test', token: 'secret-token' },
+      });
+
+      expect(started.id).toBeTypeOf('number');
+      expect(started.status).toBe('running');
+      expect(started.durationMs).toBeNull();
+      expect(started.argsRedacted).toContain('[REDACTED]');
+      expect(started.argsRedacted).not.toContain('secret-token');
+
+      // While running, /api/admin/logs exposes the entry as running and onAudit has not fired yet.
+      const midHistory = await request(hub.admin).get('/api/admin/logs').expect(200);
+      expect(midHistory.body.now).toBeTypeOf('number');
+      expect(midHistory.body.entries).toHaveLength(1);
+      expect(midHistory.body.entries[0].id).toBe(started.id);
+      expect(midHistory.body.entries[0].status).toBe('running');
+      expect(completedEvents).toHaveLength(0);
+
+      // Finalizing updates the exact same row in place and emits the completed entry.
+      const finished = hub.auditService.finish(started, {
+        ok: true,
+        durationMs: 1234,
+        resultSummary: 'done',
+      });
+      expect(finished.id).toBe(started.id);
+      expect(finished.status).toBe('completed');
+      expect(finished.durationMs).toBe(1234);
+
+      const finalHistory = await request(hub.admin).get('/api/admin/logs').expect(200);
+      expect(finalHistory.body.entries).toHaveLength(1);
+      expect(finalHistory.body.entries[0].id).toBe(started.id);
+      expect(finalHistory.body.entries[0].status).toBe('completed');
+      expect(finalHistory.body.entries[0].durationMs).toBe(1234);
+      expect(finalHistory.body.entries[0].resultSummary).toBe('done');
+
+      expect(streamEvents).toEqual([
+        { id: started.id, status: 'running', durationMs: null, ok: true },
+        { id: started.id, status: 'completed', durationMs: 1234, ok: true },
+      ]);
+      expect(completedEvents).toEqual([{ id: started.id, status: 'completed' }]);
+    } finally {
+      unsubStream();
+      unsubCompleted();
+    }
+  });
+
   it('keeps the gateway blind to every console endpoint', async () => {
     const hub = buildHub({ root: makeTempDir('isolation') });
     for (const pathName of [

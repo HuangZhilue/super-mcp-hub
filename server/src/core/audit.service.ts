@@ -6,6 +6,8 @@ export const MAX_AUDIT_ARGS_BYTES = 8 * 1024;
 export const MAX_AUDIT_SUMMARY_CHARS = 500;
 export const MAX_AUDIT_ERROR_CHARS = 1000;
 
+export type AuditLogStatus = 'running' | 'completed';
+
 export interface AuditLogInput {
   level?: LogLevel;
   event: string;
@@ -21,9 +23,31 @@ export interface AuditLogInput {
   error?: string;
 }
 
+export interface AuditLogStartInput {
+  ts?: number;
+  level?: LogLevel;
+  event: string;
+  toolName?: string;
+  serverId?: string;
+  profile?: string;
+  clientId?: string;
+  ip?: string;
+  args?: unknown;
+}
+
+export interface AuditLogFinishInput {
+  level?: LogLevel;
+  serverId?: string;
+  ok: boolean;
+  durationMs?: number;
+  resultSummary?: string;
+  error?: string;
+}
+
 export interface AuditLogEntry {
   id?: number;
   ts: number;
+  status?: AuditLogStatus;
   level: LogLevel;
   event: string;
   toolName: string | null;
@@ -94,7 +118,7 @@ function serializeRedactedArgs(args: unknown): string | null {
   }
 }
 
-function mapRowToEntry(row: AuditLogRow): AuditLogEntry {
+function mapRowToEntry(row: AuditLogRow, status: AuditLogStatus = 'completed'): AuditLogEntry {
   const level =
     row.level === 'debug' || row.level === 'info' || row.level === 'warn' || row.level === 'error'
       ? row.level
@@ -102,6 +126,7 @@ function mapRowToEntry(row: AuditLogRow): AuditLogEntry {
   return {
     id: row.id,
     ts: row.ts,
+    status,
     level,
     event: row.event,
     toolName: row.tool_name,
@@ -126,6 +151,7 @@ export class AuditService {
   private readonly db?: HubDatabase;
   private readonly logger: Logger;
   private readonly now: () => number;
+  private readonly activeEntries = new Map<number, AuditLogEntry>();
 
   constructor(options: AuditServiceOptions = {}) {
     this.db = options.db;
@@ -133,11 +159,182 @@ export class AuditService {
     this.now = options.now ?? (() => Date.now());
   }
 
+  private emitEvent(eventName: 'audit' | 'audit:start', entry: AuditLogEntry): void {
+    for (const listener of this.emitter.listeners(eventName)) {
+      try {
+        (listener as (item: AuditLogEntry) => void)(entry);
+      } catch (err) {
+        this.logger.warn('audit listener threw error', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  }
+
   onAudit(listener: (entry: AuditLogEntry) => void): () => void {
     this.emitter.on('audit', listener);
     return () => {
       this.emitter.off('audit', listener);
     };
+  }
+
+  onAuditStart(listener: (entry: AuditLogEntry) => void): () => void {
+    this.emitter.on('audit:start', listener);
+    return () => {
+      this.emitter.off('audit:start', listener);
+    };
+  }
+
+  /**
+   * Subscribes to both in-progress start events and finalized audit entries for
+   * live SSE streaming (Network-panel style lifecycle updates).
+   */
+  onAuditStream(listener: (entry: AuditLogEntry) => void): () => void {
+    const unsubStart = this.onAuditStart(listener);
+    const unsubAudit = this.onAudit(listener);
+    return () => {
+      unsubStart();
+      unsubAudit();
+    };
+  }
+
+  start(input: AuditLogStartInput): AuditLogEntry {
+    const ts = input.ts ?? this.now();
+    const level: LogLevel = input.level ?? 'info';
+    const argsRedacted = serializeRedactedArgs(input.args);
+
+    const entry: AuditLogEntry = {
+      ts,
+      status: 'running',
+      level,
+      event: input.event,
+      toolName: input.toolName ?? null,
+      serverId: input.serverId ?? null,
+      profile: input.profile ?? null,
+      clientId: input.clientId ?? null,
+      ip: input.ip ?? null,
+      ok: true,
+      durationMs: null,
+      argsRedacted,
+      resultSummary: null,
+      error: null,
+    };
+
+    if (this.db && !this.db.isClosed) {
+      try {
+        const id = this.db.insert(
+          `INSERT INTO audit_logs (
+            ts, level, event, tool_name, server_id, profile, client_id, ip, ok, duration_ms, args_redacted, result_summary, error
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            entry.ts,
+            entry.level,
+            entry.event,
+            entry.toolName,
+            entry.serverId,
+            entry.profile,
+            entry.clientId,
+            entry.ip,
+            1,
+            null,
+            entry.argsRedacted,
+            null,
+            null,
+          ],
+        );
+        entry.id = id;
+        this.activeEntries.set(id, entry);
+      } catch (err) {
+        this.logger.warn('failed to write pending audit_logs row', {
+          event: entry.event,
+          toolName: entry.toolName,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    this.emitEvent('audit:start', entry);
+    return entry;
+  }
+
+  finish(started: AuditLogEntry, input: AuditLogFinishInput): AuditLogEntry {
+    const level: LogLevel = input.level ?? (input.ok ? 'info' : 'warn');
+    const resultSummary =
+      input.resultSummary !== undefined
+        ? truncateChars(redactText(input.resultSummary), MAX_AUDIT_SUMMARY_CHARS)
+        : null;
+    const errorText =
+      input.error !== undefined ? truncateChars(redactText(input.error), MAX_AUDIT_ERROR_CHARS) : null;
+    const durationMs =
+      input.durationMs !== undefined ? input.durationMs : Math.max(0, this.now() - started.ts);
+
+    const entry: AuditLogEntry = {
+      ...started,
+      status: 'completed',
+      level,
+      serverId: input.serverId ?? started.serverId,
+      ok: input.ok,
+      durationMs,
+      resultSummary,
+      error: errorText,
+    };
+
+    if (started.id !== undefined) {
+      this.activeEntries.delete(started.id);
+    }
+
+    if (this.db && !this.db.isClosed) {
+      try {
+        if (entry.id !== undefined) {
+          this.db.run(
+            `UPDATE audit_logs
+             SET level = ?, server_id = ?, ok = ?, duration_ms = ?, result_summary = ?, error = ?
+             WHERE id = ?`,
+            [
+              entry.level,
+              entry.serverId,
+              entry.ok ? 1 : 0,
+              entry.durationMs,
+              entry.resultSummary,
+              entry.error,
+              entry.id,
+            ],
+          );
+        } else {
+          const id = this.db.insert(
+            `INSERT INTO audit_logs (
+              ts, level, event, tool_name, server_id, profile, client_id, ip, ok, duration_ms, args_redacted, result_summary, error
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+              entry.ts,
+              entry.level,
+              entry.event,
+              entry.toolName,
+              entry.serverId,
+              entry.profile,
+              entry.clientId,
+              entry.ip,
+              entry.ok ? 1 : 0,
+              entry.durationMs,
+              entry.argsRedacted,
+              entry.resultSummary,
+              entry.error,
+            ],
+          );
+          entry.id = id;
+        }
+      } catch (err) {
+        this.logger.warn('failed to finalize audit_logs row', {
+          id: entry.id,
+          event: entry.event,
+          toolName: entry.toolName,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    this.emitEvent('audit', entry);
+    return entry;
   }
 
   record(input: AuditLogInput): AuditLogEntry {
@@ -153,6 +350,7 @@ export class AuditService {
 
     const entry: AuditLogEntry = {
       ts,
+      status: 'completed',
       level,
       event: input.event,
       toolName: input.toolName ?? null,
@@ -199,16 +397,7 @@ export class AuditService {
       }
     }
 
-    for (const listener of this.emitter.listeners('audit')) {
-      try {
-        (listener as (item: AuditLogEntry) => void)(entry);
-      } catch (err) {
-        this.logger.warn('audit listener threw error', {
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
-    }
-
+    this.emitEvent('audit', entry);
     return entry;
   }
 
@@ -244,6 +433,8 @@ export class AuditService {
       [...params, limit, offset],
     );
 
-    return rows.map(mapRowToEntry);
+    return rows.map((row) =>
+      mapRowToEntry(row, this.activeEntries.has(row.id) ? 'running' : 'completed'),
+    );
   }
 }

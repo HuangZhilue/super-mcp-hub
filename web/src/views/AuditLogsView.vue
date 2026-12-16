@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import {
   Activity,
   Braces,
@@ -7,6 +7,7 @@ import {
   ChevronRight,
   CircleAlert,
   FileText,
+  Loader2,
   Pause,
   Play,
   Radio,
@@ -23,11 +24,16 @@ import { pushToast } from '@/composables/useHub';
 
 const MAX_ENTRIES = 500;
 const PAUSE_BUFFER_LIMIT = 2_000;
-const FRESH_ANIMATION_MS = 900;
+const FRESH_ANIMATION_MS = 1_250;
+const FINISH_REFLASH_MIN_AGE_MS = 450;
+const LIVE_TICK_MS = 50;
 const MAX_ANIMATED_BATCH = 20;
 
+type FreshPhase = 'enter' | 'finish';
+
 const entries = shallowRef<AuditLogEntry[]>([]);
-const freshKeys = shallowRef<Set<string>>(new Set());
+const freshModes = shallowRef<Map<string, FreshPhase>>(new Map());
+const liveNow = ref(Date.now());
 const paused = ref(false);
 const connected = ref(false);
 const loading = ref(false);
@@ -47,86 +53,171 @@ let highlighterPromise: Promise<typeof import('@/utils/audit-highlight')> | null
 const highlightedBlocks = new Map<string, import('@/utils/audit-highlight').AuditCodeLine[]>();
 const MAX_HIGHLIGHT_CACHE = 64;
 const freshTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const freshStartedAt = new Map<string, number>();
+let liveTimer: ReturnType<typeof setInterval> | null = null;
+let serverClockOffsetMs = 0;
 let highestSeenId = -1;
 
 function entryKey(entry: AuditLogEntry): string {
   return entry.id !== undefined ? `id:${entry.id}` : `ts:${entry.ts}:${entry.toolName ?? ''}:${entry.event}`;
 }
 
+function isRunning(entry: AuditLogEntry): boolean {
+  return entry.status === 'running';
+}
+
+function syncClockOffset(serverNow: unknown): void {
+  if (typeof serverNow === 'number' && Number.isFinite(serverNow)) {
+    serverClockOffsetMs = serverNow - Date.now();
+  }
+}
+
+function stopLiveClock(): void {
+  if (liveTimer !== null) {
+    clearInterval(liveTimer);
+    liveTimer = null;
+  }
+}
+
+function ensureLiveClock(active: boolean): void {
+  if (!active) {
+    stopLiveClock();
+    return;
+  }
+  liveNow.value = Date.now();
+  if (liveTimer !== null) return;
+  liveTimer = setInterval(() => {
+    liveNow.value = Date.now();
+  }, LIVE_TICK_MS);
+}
+
 function clearFreshHighlights(keys?: Iterable<string>): void {
   if (!keys) {
     for (const timer of freshTimers.values()) clearTimeout(timer);
     freshTimers.clear();
-    if (freshKeys.value.size > 0) freshKeys.value = new Set();
+    freshStartedAt.clear();
+    if (freshModes.value.size > 0) freshModes.value = new Map();
     return;
   }
 
   let changed = false;
-  const next = new Set(freshKeys.value);
+  const next = new Map(freshModes.value);
   for (const key of keys) {
     const timer = freshTimers.get(key);
     if (timer !== undefined) {
       clearTimeout(timer);
       freshTimers.delete(key);
     }
+    freshStartedAt.delete(key);
     if (next.delete(key)) changed = true;
   }
-  if (changed) freshKeys.value = next;
+  if (changed) freshModes.value = next;
 }
 
-function markFresh(keys: string[]): void {
+function markFresh(keys: string[], phase: FreshPhase = 'enter'): void {
   if (keys.length === 0) return;
   const targets = keys.slice(0, MAX_ANIMATED_BATCH);
-  const next = new Set(freshKeys.value);
+  const next = new Map(freshModes.value);
+  const nowTs = Date.now();
   for (const key of targets) {
-    next.add(key);
+    next.set(key, phase);
+    freshStartedAt.set(key, nowTs);
     const existing = freshTimers.get(key);
     if (existing !== undefined) clearTimeout(existing);
     const timer = setTimeout(() => {
       freshTimers.delete(key);
-      if (!freshKeys.value.has(key)) return;
-      const updated = new Set(freshKeys.value);
+      freshStartedAt.delete(key);
+      if (!freshModes.value.has(key)) return;
+      const updated = new Map(freshModes.value);
       updated.delete(key);
-      freshKeys.value = updated;
+      freshModes.value = updated;
     }, FRESH_ANIMATION_MS);
     freshTimers.set(key, timer);
   }
-  freshKeys.value = next;
+  freshModes.value = next;
 }
 
-function isFreshEntry(entry: AuditLogEntry): boolean {
-  return freshKeys.value.has(entryKey(entry));
+function isEnteringEntry(entry: AuditLogEntry): boolean {
+  return freshModes.value.get(entryKey(entry)) === 'enter';
 }
 
 function freshRowClass(entry: AuditLogEntry): string {
-  if (!isFreshEntry(entry)) return '';
-  if (!entry.ok || entry.level === 'error') return 'audit-row-fresh audit-row-fresh-fail';
-  if (entry.level === 'warn') return 'audit-row-fresh audit-row-fresh-warn';
-  return 'audit-row-fresh audit-row-fresh-ok';
+  const phase = freshModes.value.get(entryKey(entry));
+  if (!phase) return '';
+  const phaseClass = phase === 'finish' ? 'audit-row-fresh-finish' : 'audit-row-fresh-enter';
+  if (isRunning(entry)) return `audit-row-fresh ${phaseClass} audit-row-fresh-running`;
+  if (!entry.ok || entry.level === 'error') return `audit-row-fresh ${phaseClass} audit-row-fresh-fail`;
+  if (entry.level === 'warn') return `audit-row-fresh ${phaseClass} audit-row-fresh-warn`;
+  return `audit-row-fresh ${phaseClass} audit-row-fresh-ok`;
 }
 
 function pushEntries(items: AuditLogEntry[], animate = false): void {
   if (items.length === 0) return;
-  const seen = new Set(entries.value.map(entryKey));
-  const fresh = items.filter((item) => !seen.has(entryKey(item)));
-  if (fresh.length === 0) return;
 
-  const orderedFresh = fresh.slice().reverse();
-  const animatableKeys = animate
+  // Merge duplicate keys inside the incoming batch while keeping arrival order.
+  const latestByKey = new Map<string, AuditLogEntry>();
+  const batchOrder: string[] = [];
+  for (const item of items) {
+    const key = entryKey(item);
+    if (!latestByKey.has(key)) batchOrder.push(key);
+    latestByKey.set(key, item);
+  }
+
+  const nextEntries = entries.value.slice();
+  const existingIndex = new Map<string, number>();
+  nextEntries.forEach((item, index) => {
+    existingIndex.set(entryKey(item), index);
+  });
+
+  const newItems: AuditLogEntry[] = [];
+  const finishHighlightKeys: string[] = [];
+  const nowTs = Date.now();
+  let updatedExisting = false;
+
+  for (const key of batchOrder) {
+    const incoming = latestByKey.get(key)!;
+    const idx = existingIndex.get(key);
+    if (idx !== undefined) {
+      const previous = nextEntries[idx]!;
+      // Never let a stale running snapshot overwrite an already completed entry.
+      if (!isRunning(previous) && isRunning(incoming)) continue;
+      nextEntries[idx] = incoming;
+      updatedExisting = true;
+
+      if (animate && isRunning(previous) && !isRunning(incoming)) {
+        const startedAt = freshStartedAt.get(key);
+        if (startedAt === undefined || nowTs - startedAt >= FINISH_REFLASH_MIN_AGE_MS) {
+          finishHighlightKeys.push(key);
+        }
+      }
+      continue;
+    }
+    newItems.push(incoming);
+  }
+
+  if (newItems.length === 0 && !updatedExisting) return;
+
+  const orderedFresh = newItems.slice().reverse();
+  const enterHighlightKeys = animate
     ? orderedFresh
         .filter((item) => item.id === undefined || item.id > highestSeenId)
         .map(entryKey)
     : [];
 
-  for (const item of fresh) {
+  for (const item of items) {
     if (item.id !== undefined && item.id > highestSeenId) {
       highestSeenId = item.id;
     }
   }
 
-  entries.value = [...orderedFresh, ...entries.value].slice(0, MAX_ENTRIES);
-  if (animatableKeys.length > 0) {
-    markFresh(animatableKeys);
+  entries.value =
+    orderedFresh.length > 0 ? [...orderedFresh, ...nextEntries].slice(0, MAX_ENTRIES) : nextEntries;
+
+  if (enterHighlightKeys.length > 0) {
+    markFresh(enterHighlightKeys, 'enter');
+  }
+  if (finishHighlightKeys.length > 0) {
+    markFresh(finishHighlightKeys, 'finish');
   }
 }
 
@@ -157,8 +248,14 @@ function connect(): void {
       // A malformed frame must never kill the stream.
     }
   });
-  stream.addEventListener('hello', () => {
+  stream.addEventListener('hello', (event) => {
     connected.value = true;
+    try {
+      const payload = JSON.parse((event as MessageEvent<string>).data) as { now?: number };
+      syncClockOffset(payload.now);
+    } catch {
+      // Ignore malformed hello payloads.
+    }
   });
 }
 
@@ -172,6 +269,7 @@ async function loadHistory(): Promise<void> {
   loading.value = true;
   try {
     const data = await api.logs({ limit: 200 });
+    syncClockOffset(data.now);
     clearFreshHighlights();
     entries.value = data.entries;
     highestSeenId = data.entries.reduce(
@@ -277,7 +375,7 @@ function codeLines(
 const filtered = computed(() => {
   const needle = query.value.trim().toLowerCase();
   return entries.value.filter((entry) => {
-    if (onlyFailures.value && entry.ok) return false;
+    if (onlyFailures.value && (isRunning(entry) || entry.ok)) return false;
     if (!needle) return true;
     return [entry.toolName, entry.event, entry.serverId, entry.profile, entry.resultSummary, entry.error]
       .filter((value): value is string => typeof value === 'string')
@@ -285,7 +383,16 @@ const filtered = computed(() => {
   });
 });
 
-const failureCount = computed(() => entries.value.filter((entry) => !entry.ok).length);
+const runningCount = computed(() => entries.value.filter(isRunning).length);
+const failureCount = computed(() => entries.value.filter((entry) => !isRunning(entry) && !entry.ok).length);
+
+watch(
+  runningCount,
+  (count) => {
+    ensureLiveClock(count > 0);
+  },
+  { immediate: true },
+);
 
 const levelTone = (level: string): string =>
   level === 'error'
@@ -296,11 +403,52 @@ const levelTone = (level: string): string =>
         ? 'text-ink-400'
         : 'text-accent';
 
-function durationTone(durationMs: number | null): string {
-  if (durationMs === null) return 'audit-duration-unavailable';
-  if (durationMs <= 50) return 'audit-duration-good';
-  if (durationMs <= 150) return 'audit-duration-warning';
+function elapsedMs(entry: AuditLogEntry): number | null {
+  if (isRunning(entry)) {
+    return Math.max(0, Math.round(liveNow.value + serverClockOffsetMs - entry.ts));
+  }
+  return entry.durationMs;
+}
+
+function durationTone(entry: AuditLogEntry): string {
+  if (isRunning(entry)) return 'audit-duration-running';
+  if (entry.durationMs === null) return 'audit-duration-unavailable';
+  if (entry.durationMs <= 50) return 'audit-duration-good';
+  if (entry.durationMs <= 150) return 'audit-duration-warning';
   return 'audit-duration-bad';
+}
+
+function durationLabel(entry: AuditLogEntry): string {
+  const ms = elapsedMs(entry);
+  return ms === null ? '—' : `${ms}ms`;
+}
+
+function durationTitle(entry: AuditLogEntry): string {
+  const ms = elapsedMs(entry);
+  if (isRunning(entry)) {
+    return `执行中，已耗时 ${ms ?? 0}ms（实时计时）`;
+  }
+  return ms === null ? '耗时不可用' : `耗时 ${ms}ms（≤50ms 绿色，≤150ms 黄色，>150ms 红色）`;
+}
+
+function statusKind(entry: AuditLogEntry): 'pass' | 'fail' | 'running' {
+  if (isRunning(entry)) return 'running';
+  return entry.ok ? 'pass' : 'fail';
+}
+
+function statusText(entry: AuditLogEntry): string {
+  if (isRunning(entry)) return '执行中';
+  return entry.ok ? '成功' : '失败';
+}
+
+function statusToneClass(entry: AuditLogEntry): string {
+  if (isRunning(entry)) return 'audit-status-running';
+  return entry.ok ? 'audit-status-ok' : 'audit-status-fail';
+}
+
+function rowStateClass(entry: AuditLogEntry): string {
+  if (isRunning(entry)) return 'audit-row-running';
+  return entry.ok ? 'audit-row-ok' : 'audit-row-fail';
 }
 
 function formatTime(ts: number): string {
@@ -323,6 +471,7 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
+  stopLiveClock();
   clearFreshHighlights();
   disconnect();
 });
@@ -380,6 +529,9 @@ onBeforeUnmount(() => {
           仅失败
         </label>
         <span class="ml-auto flex flex-wrap items-center gap-x-3 gap-y-1 text-2xs text-ink-400">
+          <span v-if="runningCount > 0" class="inline-flex items-center gap-1 text-sky-400">
+            <Loader2 :size="11" class="animate-spin" />{{ runningCount }} 条进行中
+          </span>
           <span class="inline-flex items-center gap-1">
             <Activity :size="11" class="text-accent" />{{ filtered.length }} 条显示
           </span>
@@ -396,13 +548,16 @@ onBeforeUnmount(() => {
             v-for="entry in filtered"
             :key="entryKey(entry)"
             class="audit-item text-2xs"
-            :class="{ 'audit-item-fresh': isFreshEntry(entry) }"
+            :class="{
+              'audit-item-fresh': isEnteringEntry(entry),
+              'audit-item-running': isRunning(entry),
+            }"
           >
             <button
               class="audit-row group w-full px-3 py-2 text-left transition-colors hover:bg-ink-800/70"
-              :class="[entry.ok ? 'audit-row-ok' : 'audit-row-fail', freshRowClass(entry)]"
+              :class="[rowStateClass(entry), freshRowClass(entry)]"
               :aria-expanded="expanded.has(entryKey(entry))"
-              :aria-label="`${entry.ok ? '成功' : '失败'} 事件 ${entry.id ?? '未知'} ${formatTime(entry.ts)}，Profile ${entry.profile ?? '未知'}，Client ${entry.clientId ?? '未知'}，${entry.event} ${entry.toolName ?? ''}`"
+              :aria-label="`${statusText(entry)} 事件 ${entry.id ?? '未知'} ${formatTime(entry.ts)}，Profile ${entry.profile ?? '未知'}，Client ${entry.clientId ?? '未知'}，${entry.event} ${entry.toolName ?? ''}`"
               @click="toggleExpand(entryKey(entry))"
             >
               <component
@@ -412,11 +567,11 @@ onBeforeUnmount(() => {
               />
               <span
                 class="audit-status inline-flex"
-                :class="entry.ok ? 'audit-status-ok' : 'audit-status-fail'"
-                :title="entry.ok ? '成功' : '失败'"
-                :aria-label="entry.ok ? '成功' : '失败'"
+                :class="statusToneClass(entry)"
+                :title="statusText(entry)"
+                :aria-label="statusText(entry)"
               >
-                <StatusIcon :status="entry.ok ? 'pass' : 'fail'" :size="11" />
+                <StatusIcon :status="statusKind(entry)" :size="11" />
               </span>
               <span class="audit-id mono tabular-nums text-accent" :title="`事件 ID：${entry.id ?? '未知'}`">
                 {{ entry.id ?? '—' }}
@@ -446,10 +601,10 @@ onBeforeUnmount(() => {
               </span>
               <span
                 class="audit-duration mono tabular-nums"
-                :class="durationTone(entry.durationMs)"
-                :title="entry.durationMs === null ? '耗时不可用' : `耗时 ${entry.durationMs}ms（≤50ms 绿色，≤150ms 黄色，>150ms 红色）`"
+                :class="durationTone(entry)"
+                :title="durationTitle(entry)"
               >
-                {{ entry.durationMs === null ? '—' : `${entry.durationMs}ms` }}
+                {{ durationLabel(entry) }}
               </span>
               <span v-if="entry.ip" class="audit-ip mono text-sky-300" :title="`来源 IP：${entry.ip}`">
                 {{ entry.ip }}
@@ -460,6 +615,15 @@ onBeforeUnmount(() => {
               v-if="expanded.has(entryKey(entry))"
               class="audit-details border-t border-ink-700 bg-ink-900/70 p-3 sm:p-4"
             >
+              <div
+                v-if="isRunning(entry) && !entry.resultSummary && !entry.error"
+                class="audit-detail-card audit-pending"
+              >
+                <div class="flex items-center gap-2 px-3 py-2.5 text-2xs text-sky-300">
+                  <Loader2 :size="13" class="shrink-0 animate-spin text-sky-400" />
+                  <span>正在执行中，等待工具返回结果… 已耗时 <strong class="mono tabular-nums">{{ durationLabel(entry) }}</strong></span>
+                </div>
+              </div>
               <div v-if="entry.resultSummary" class="audit-detail-card audit-summary">
                 <h3 class="audit-detail-title">
                   <FileText :size="13" class="text-accent" />
@@ -519,10 +683,15 @@ onBeforeUnmount(() => {
 <style scoped>
 .audit-item {
   border-left: 2px solid transparent;
+  transition: border-color 180ms ease;
+}
+
+.audit-item-running {
+  border-left-color: rgb(56 189 248 / 0.72);
 }
 
 .audit-item-fresh {
-  animation: audit-item-enter 300ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: audit-item-enter 340ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .audit-row {
@@ -547,6 +716,26 @@ onBeforeUnmount(() => {
   --audit-fresh-glow: rgb(56 189 248 / 0.72);
   --audit-fresh-edge: rgb(56 189 248 / 0.3);
   --audit-fresh-sweep: rgb(186 230 253 / 0.22);
+}
+
+.audit-row-fresh-running {
+  --audit-fresh-accent: #38bdf8;
+  --audit-fresh-grad-start: rgb(56 189 248 / 0.38);
+  --audit-fresh-grad-mid: rgb(14 165 233 / 0.22);
+  --audit-fresh-grad-end: rgb(47 129 247 / 0.08);
+  --audit-fresh-glow: rgb(56 189 248 / 0.78);
+  --audit-fresh-edge: rgb(56 189 248 / 0.34);
+  --audit-fresh-sweep: rgb(186 230 253 / 0.26);
+}
+
+.audit-row-fresh-ok {
+  --audit-fresh-accent: #3fb950;
+  --audit-fresh-grad-start: rgb(63 185 80 / 0.32);
+  --audit-fresh-grad-mid: rgb(47 129 247 / 0.2);
+  --audit-fresh-grad-end: rgb(56 189 248 / 0.08);
+  --audit-fresh-glow: rgb(63 185 80 / 0.72);
+  --audit-fresh-edge: rgb(63 185 80 / 0.3);
+  --audit-fresh-sweep: rgb(187 247 208 / 0.22);
 }
 
 .audit-row-fresh-warn {
@@ -590,7 +779,14 @@ onBeforeUnmount(() => {
     inset 3px 0 0 0 var(--audit-fresh-accent),
     inset 20px 0 28px -14px var(--audit-fresh-glow),
     inset 0 1px 0 0 var(--audit-fresh-edge);
-  animation: audit-fresh-gradient 850ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.audit-row-fresh-enter::before {
+  animation: audit-fresh-gradient 1200ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.audit-row-fresh-finish::before {
+  animation: audit-finish-gradient 1200ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .audit-row-fresh::after {
@@ -602,15 +798,30 @@ onBeforeUnmount(() => {
     transparent 70%,
     transparent 100%
   );
-  animation: audit-fresh-sweep 680ms cubic-bezier(0.25, 0.8, 0.25, 1) both;
 }
 
-.audit-row-fresh .audit-status {
-  animation: audit-fresh-icon-pop 650ms cubic-bezier(0.22, 1, 0.36, 1) both;
+.audit-row-fresh-enter::after {
+  animation: audit-fresh-sweep 920ms cubic-bezier(0.25, 0.8, 0.25, 1) both;
 }
 
-.audit-row-fresh .audit-id {
-  animation: audit-fresh-id-glow 650ms cubic-bezier(0.22, 1, 0.36, 1) both;
+.audit-row-fresh-finish::after {
+  animation: audit-finish-sweep 920ms cubic-bezier(0.25, 0.8, 0.25, 1) both;
+}
+
+.audit-row-fresh-enter .audit-status {
+  animation: audit-fresh-icon-pop 900ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.audit-row-fresh-finish .audit-status {
+  animation: audit-finish-icon-pop 900ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.audit-row-fresh-enter .audit-id {
+  animation: audit-fresh-id-glow 900ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.audit-row-fresh-finish .audit-id {
+  animation: audit-finish-id-glow 900ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 @keyframes audit-item-enter {
@@ -628,11 +839,26 @@ onBeforeUnmount(() => {
   0% {
     opacity: 0;
   }
-  14% {
+  12% {
     opacity: 1;
   }
-  34% {
-    opacity: 0.9;
+  42% {
+    opacity: 0.88;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes audit-finish-gradient {
+  0% {
+    opacity: 0;
+  }
+  12% {
+    opacity: 1;
+  }
+  42% {
+    opacity: 0.88;
   }
   100% {
     opacity: 0;
@@ -644,10 +870,27 @@ onBeforeUnmount(() => {
     opacity: 0;
     transform: translateX(-100%);
   }
-  18% {
+  16% {
     opacity: 1;
   }
-  72% {
+  74% {
+    opacity: 0.65;
+  }
+  100% {
+    opacity: 0;
+    transform: translateX(100%);
+  }
+}
+
+@keyframes audit-finish-sweep {
+  0% {
+    opacity: 0;
+    transform: translateX(-100%);
+  }
+  16% {
+    opacity: 1;
+  }
+  74% {
     opacity: 0.65;
   }
   100% {
@@ -661,7 +904,22 @@ onBeforeUnmount(() => {
     filter: brightness(1);
     transform: scale(1);
   }
-  22% {
+  20% {
+    filter: brightness(1.38);
+    transform: scale(1.18);
+  }
+  100% {
+    filter: brightness(1);
+    transform: scale(1);
+  }
+}
+
+@keyframes audit-finish-icon-pop {
+  0% {
+    filter: brightness(1);
+    transform: scale(1);
+  }
+  20% {
     filter: brightness(1.38);
     transform: scale(1.18);
   }
@@ -676,7 +934,22 @@ onBeforeUnmount(() => {
     filter: brightness(1);
     text-shadow: none;
   }
-  22% {
+  20% {
+    filter: brightness(1.35);
+    text-shadow: 0 0 10px var(--audit-fresh-glow);
+  }
+  100% {
+    filter: brightness(1);
+    text-shadow: none;
+  }
+}
+
+@keyframes audit-finish-id-glow {
+  0% {
+    filter: brightness(1);
+    text-shadow: none;
+  }
+  20% {
     filter: brightness(1.35);
     text-shadow: 0 0 10px var(--audit-fresh-glow);
   }
@@ -694,7 +967,7 @@ onBeforeUnmount(() => {
   }
 
   .audit-row-fresh::before {
-    animation-duration: 600ms;
+    animation-duration: 750ms;
   }
 
   .audit-row-fresh::after {
@@ -704,6 +977,10 @@ onBeforeUnmount(() => {
 
 .audit-row-ok {
   border-left-color: transparent;
+}
+
+.audit-row-running {
+  background: rgb(56 189 248 / 0.045);
 }
 
 .audit-row-fail {
@@ -717,6 +994,10 @@ onBeforeUnmount(() => {
 
 .audit-status-ok {
   color: #3fb950;
+}
+
+.audit-status-running {
+  color: #38bdf8;
 }
 
 .audit-status-fail {
@@ -792,6 +1073,10 @@ onBeforeUnmount(() => {
   text-align: right;
 }
 
+.audit-duration-running {
+  color: #38bdf8;
+}
+
 .audit-duration-good {
   color: #3fb950;
 }
@@ -830,9 +1115,15 @@ onBeforeUnmount(() => {
   background: #0d1117;
 }
 
+.audit-pending,
 .audit-error,
 .audit-metadata {
   grid-column: 1 / -1;
+}
+
+.audit-pending {
+  border-color: rgb(56 189 248 / 0.3);
+  background: rgb(56 189 248 / 0.06);
 }
 
 .audit-error {

@@ -876,7 +876,7 @@ export function createAdminRouter(options: AdminRouterOptions): Router {
       ...(req.query.ok === 'true' ? { ok: true } : {}),
       ...(req.query.ok === 'false' ? { ok: false } : {}),
     });
-    res.status(200).json({ entries, limit, offset });
+    res.status(200).json({ entries, limit, offset, now: now() });
   });
 
   router.get('/logs/stream', (req: Request, res: Response) => {
@@ -899,7 +899,7 @@ export function createAdminRouter(options: AdminRouterOptions): Router {
       write('audit', entry);
     }
 
-    const unsubscribe = options.auditService.onAudit((entry: AuditLogEntry) => {
+    const unsubscribe = options.auditService.onAuditStream((entry: AuditLogEntry) => {
       write('audit', entry);
     });
     const heartbeat = setInterval(() => write('ping', { ts: now() }), 15_000);

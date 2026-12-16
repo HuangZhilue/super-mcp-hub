@@ -618,6 +618,26 @@ export class ToolRegistryService {
     throw new ToolAccessError(name, `Unknown meta tool: ${name}`);
   }
 
+  private inferServerId(
+    config: HubConfig,
+    profile: ProfileConfig,
+    name: string,
+    args: Record<string, unknown>,
+  ): string | undefined {
+    if (config.exposeMode === 'meta') {
+      if (
+        (name === 'hub_invoke_tool' ||
+          name === 'hub_invoke_readonly' ||
+          name === 'hub_get_tool_schema') &&
+        typeof args.toolName === 'string'
+      ) {
+        return this.resolveExternalTarget(config, profile, args.toolName)?.serverId;
+      }
+      return undefined;
+    }
+    return this.resolveExternalTarget(config, profile, name)?.serverId;
+  }
+
   async callTool(
     name: string,
     args: Record<string, unknown>,
@@ -626,7 +646,55 @@ export class ToolRegistryService {
     const started = Date.now();
     const config = this.runtime.getConfig();
     const activeProfileName = this.resolveActiveProfileName(config, context.profileName);
-    let resolvedServerId: string | undefined;
+    const activeProfile = resolveProfile(config, context.profileName);
+    let resolvedServerId: string | undefined = this.inferServerId(config, activeProfile, name, args);
+
+    const pendingAudit = this.auditService?.start({
+      ts: started,
+      level: 'info',
+      event: 'tools/call',
+      toolName: name,
+      ...(resolvedServerId ? { serverId: resolvedServerId } : {}),
+      profile: activeProfileName,
+      ...(context.clientId ? { clientId: context.clientId } : {}),
+      ...(context.ip ? { ip: context.ip } : {}),
+      args,
+    });
+
+    const finalizeAudit = (finishInput: {
+      level: 'info' | 'warn' | 'error';
+      ok: boolean;
+      resultSummary?: string;
+      error?: string;
+    }): void => {
+      if (!this.auditService) return;
+      const durationMs = Math.max(0, Date.now() - started);
+      if (pendingAudit) {
+        this.auditService.finish(pendingAudit, {
+          level: finishInput.level,
+          ...(resolvedServerId ? { serverId: resolvedServerId } : {}),
+          ok: finishInput.ok,
+          durationMs,
+          ...(finishInput.resultSummary ? { resultSummary: finishInput.resultSummary } : {}),
+          ...(finishInput.error ? { error: finishInput.error } : {}),
+        });
+        return;
+      }
+      this.auditService.record({
+        level: finishInput.level,
+        event: 'tools/call',
+        toolName: name,
+        ...(resolvedServerId ? { serverId: resolvedServerId } : {}),
+        profile: activeProfileName,
+        ...(context.clientId ? { clientId: context.clientId } : {}),
+        ...(context.ip ? { ip: context.ip } : {}),
+        ok: finishInput.ok,
+        durationMs,
+        args,
+        ...(finishInput.resultSummary ? { resultSummary: finishInput.resultSummary } : {}),
+        ...(finishInput.error ? { error: finishInput.error } : {}),
+      });
+    };
 
     try {
       let execution: { result: ToolCallResult; serverId?: string };
@@ -648,21 +716,13 @@ export class ToolRegistryService {
         execution = await this.executeUnderlyingTool(name, args, context);
       }
 
-      resolvedServerId = execution.serverId;
+      resolvedServerId = execution.serverId ?? resolvedServerId;
       const summary = summarizeResult(execution.result);
       const ok = execution.result.isError !== true;
 
-      this.auditService?.record({
+      finalizeAudit({
         level: ok ? 'info' : 'warn',
-        event: 'tools/call',
-        toolName: name,
-        ...(resolvedServerId ? { serverId: resolvedServerId } : {}),
-        profile: activeProfileName,
-        ...(context.clientId ? { clientId: context.clientId } : {}),
-        ...(context.ip ? { ip: context.ip } : {}),
         ok,
-        durationMs: Date.now() - started,
-        args,
         ...(summary.resultSummary ? { resultSummary: summary.resultSummary } : {}),
         ...(summary.error ? { error: summary.error } : {}),
       });
@@ -670,17 +730,9 @@ export class ToolRegistryService {
       return execution.result;
     } catch (error) {
       if (error instanceof ToolAccessError) {
-        this.auditService?.record({
+        finalizeAudit({
           level: 'warn',
-          event: 'tools/call',
-          toolName: name,
-          ...(resolvedServerId ? { serverId: resolvedServerId } : {}),
-          profile: activeProfileName,
-          ...(context.clientId ? { clientId: context.clientId } : {}),
-          ...(context.ip ? { ip: context.ip } : {}),
           ok: false,
-          durationMs: Date.now() - started,
-          args,
           error: error.message,
         });
         throw error;
@@ -691,17 +743,9 @@ export class ToolRegistryService {
         toolName: name,
         error: msg,
       });
-      this.auditService?.record({
+      finalizeAudit({
         level: 'error',
-        event: 'tools/call',
-        toolName: name,
-        ...(resolvedServerId ? { serverId: resolvedServerId } : {}),
-        profile: activeProfileName,
-        ...(context.clientId ? { clientId: context.clientId } : {}),
-        ...(context.ip ? { ip: context.ip } : {}),
         ok: false,
-        durationMs: Date.now() - started,
-        args,
         error: msg,
       });
       return errorResult(`Tool "${name}" failed: ${msg}`);

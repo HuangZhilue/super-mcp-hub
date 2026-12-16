@@ -216,6 +216,7 @@ export interface DoctorReport {
 export interface AuditLogEntry {
   id?: number;
   ts: number;
+  status?: 'running' | 'completed';
   level: 'debug' | 'info' | 'warn' | 'error';
   event: string;
   toolName: string | null;
@@ -675,7 +676,7 @@ export const api = {
     if (params.toolName) search.set('toolName', params.toolName);
     if (params.event) search.set('event', params.event);
     const qs = search.toString();
-    return request<{ entries: AuditLogEntry[]; limit: number; offset: number }>(
+    return request<{ entries: AuditLogEntry[]; limit: number; offset: number; now?: number }>(
       `/api/admin/logs${qs ? `?${qs}` : ''}`,
     );
   },
