@@ -25,6 +25,24 @@ $ErrorActionPreference = 'Stop'
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 
+function Invoke-Npm {
+  param(
+    [Parameter(ValueFromRemainingArguments = $true)]
+    [string[]]$NpmArgs
+  )
+
+  # Prefer npm.cmd on Windows; npm.ps1 accesses $MyInvocation.Statement, which throws
+  # PropertyNotFoundStrict in Windows PowerShell 5.1 under Set-StrictMode -Version Latest.
+  $npmCmd = Get-Command npm.cmd -ErrorAction SilentlyContinue
+  if ($npmCmd) {
+    & $npmCmd.Source @NpmArgs
+    return
+  }
+
+  Set-StrictMode -Off
+  & npm @NpmArgs
+}
+
 function Read-DotEnvMap {
   param([string]$Path)
   $map = @{}
@@ -121,7 +139,7 @@ try {
   $nodeModulesDir = Join-Path $RepoRoot 'node_modules'
   if ((-not (Test-Path -LiteralPath $nodeModulesDir)) -and (-not $SkipInstall)) {
     Write-Host "[INFO] 未检测到 node_modules，正在执行 npm install ..." -ForegroundColor Cyan
-    & npm install
+    Invoke-Npm install
     if ($LASTEXITCODE -ne 0) {
       Write-Host "[ERROR] npm install 失败（退出码 $LASTEXITCODE）。" -ForegroundColor Red
       exit $LASTEXITCODE
@@ -154,7 +172,7 @@ try {
 
   if ($needsBuild) {
     Write-Host "[INFO] 检测到构建产物缺失或落后于源文件，正在执行 npm run build ..." -ForegroundColor Cyan
-    & npm run build
+    Invoke-Npm run build
     if ($LASTEXITCODE -ne 0) {
       Write-Host "[ERROR] npm run build 失败（退出码 $LASTEXITCODE）。" -ForegroundColor Red
       exit $LASTEXITCODE
