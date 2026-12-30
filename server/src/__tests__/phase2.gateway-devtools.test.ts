@@ -714,12 +714,13 @@ describe('Phase 2 — Streamable HTTP /mcp Gateway', () => {
       name: string;
       annotations: Record<string, unknown>;
     }>;
-    expect(listedTools.length).toBe(19);
+    expect(listedTools.length).toBe(20);
     const listedNames = new Set(listedTools.map((t) => t.name));
     for (const expectedName of [
       'workspace_list',
       'fs_list',
       'fs_read',
+      'fs_read_image',
       'fs_batch_read',
       'fs_search',
       'fs_edit',

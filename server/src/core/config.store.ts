@@ -370,6 +370,7 @@ export const DEFAULT_BUILTIN_TOOL_IDS = [
   'workspace_list',
   'fs_list',
   'fs_read',
+  'fs_read_image',
   'fs_batch_read',
   'fs_search',
   'fs_edit',
