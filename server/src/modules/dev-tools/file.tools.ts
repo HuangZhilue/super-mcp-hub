@@ -7,11 +7,21 @@ import { z } from 'zod';
 import {
   errorResult,
   formatZodError,
+  MAX_TEXT_OUTPUT_BYTES,
   textResult,
   type DevToolsRuntime,
+  type McpContentBlock,
   type RegisteredTool,
   type ToolCallResult,
 } from './tool.util.js';
+import {
+  DEFAULT_IMAGE_MAX_WIDTH,
+  DEFAULT_IMAGE_QUALITY,
+  DEFAULT_IMAGE_TARGET_BYTES,
+  MAX_BASE64_TEXT_TARGET_BYTES,
+  MAX_RAW_IMAGE_BYTES,
+  processImageFile,
+} from './image.util.js';
 import { assertInWorkspace } from './workspace.guard.js';
 
 export const IGNORED_DIR_NAMES = new Set(['node_modules', '.git', 'dist']);
@@ -32,6 +42,8 @@ const IMAGE_MIME_BY_EXT: Record<string, string> = {
 export interface FileToolsOptions {
   /** Override ripgrep binary (useful for testing pure-Node fallback). */
   rgBinary?: string;
+  /** Override Python binary for image processing (useful for testing fallback). */
+  pythonBinary?: string;
 }
 
 function guardWorkspacePath(runtime: DevToolsRuntime, targetPath: string): string {
@@ -193,6 +205,75 @@ const fsReadSchema = z.object({
   startLine: z.number().int().min(1).default(1),
   endLine: z.number().int().min(1).optional(),
 });
+
+const fsReadImageSchema = z
+  .object({
+    filePath: z.string().min(1),
+    mode: z.enum(['both', 'base64_text', 'mcp_image']).default('both'),
+    maxWidth: z.number().int().min(64).max(2048).default(DEFAULT_IMAGE_MAX_WIDTH),
+    quality: z.number().int().min(10).max(95).default(DEFAULT_IMAGE_QUALITY),
+    format: z.enum(['jpeg', 'webp', 'png']).default('jpeg'),
+    targetMaxBytes: z
+      .number()
+      .int()
+      .min(4096)
+      .max(MAX_IMAGE_BYTES)
+      .default(DEFAULT_IMAGE_TARGET_BYTES),
+    grid: z
+      .object({
+        cols: z.number().int().min(1).max(6),
+        rows: z.number().int().min(1).max(6),
+        index: z.number().int().min(1).max(36),
+      })
+      .optional(),
+    cropRatio: z
+      .object({
+        x: z.number().min(0).max(1),
+        y: z.number().min(0).max(1),
+        w: z.number().gt(0).max(1),
+        h: z.number().gt(0).max(1),
+      })
+      .optional(),
+  })
+  .superRefine((val, ctx) => {
+    if (val.grid && val.cropRatio) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Provide either grid or cropRatio, not both',
+      });
+    }
+    if (val.grid && val.grid.index > val.grid.cols * val.grid.rows) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['grid', 'index'],
+        message: `grid.index (${val.grid.index}) must be <= cols * rows (${val.grid.cols * val.grid.rows})`,
+      });
+    }
+    if (val.cropRatio && val.cropRatio.x + val.cropRatio.w > 1.0001) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['cropRatio', 'w'],
+        message: 'cropRatio.x + cropRatio.w must be <= 1',
+      });
+    }
+    if (val.cropRatio && val.cropRatio.y + val.cropRatio.h > 1.0001) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['cropRatio', 'h'],
+        message: 'cropRatio.y + cropRatio.h must be <= 1',
+      });
+    }
+    if (
+      (val.mode === 'base64_text' || val.mode === 'both') &&
+      val.targetMaxBytes > MAX_BASE64_TEXT_TARGET_BYTES
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['targetMaxBytes'],
+        message: `targetMaxBytes (${val.targetMaxBytes}) exceeds ${MAX_BASE64_TEXT_TARGET_BYTES} bytes safe limit for ${val.mode} mode (use mode="mcp_image" for larger payloads)`,
+      });
+    }
+  });
 
 function readTextSnippet(
   runtime: DevToolsRuntime,
@@ -1149,10 +1230,147 @@ export function createFileTools(
     },
   };
 
+  const fsReadImageTool: RegisteredTool = {
+    name: 'fs_read_image',
+    description:
+      `Read a local image (<= ${Math.round(MAX_RAW_IMAGE_BYTES / (1024 * 1024))}MB) with automatic resizing, optional storyboard grid/region cropping, and adaptive compression to fit inside a single MCP response. Supports mode="both" (default: compact data-URI text + MCP image block), "base64_text" (ideal for text-only Remote MCP bridges), or "mcp_image".`,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        filePath: { type: 'string', description: 'Target image file path within workspaceRoots.' },
+        mode: {
+          type: 'string',
+          enum: ['both', 'base64_text', 'mcp_image'],
+          default: 'both',
+          description:
+            'Output mode: "both" (default, metadata + data URI text + MCP image block), "base64_text" (text-only single-call data URI), or "mcp_image" (metadata text + MCP image block).',
+        },
+        maxWidth: {
+          type: 'integer',
+          minimum: 64,
+          maximum: 2048,
+          default: DEFAULT_IMAGE_MAX_WIDTH,
+          description: 'Maximum output width in pixels (default 960).',
+        },
+        quality: {
+          type: 'integer',
+          minimum: 10,
+          maximum: 95,
+          default: DEFAULT_IMAGE_QUALITY,
+          description: 'Initial JPEG/WebP quality (default 78; keeps q>=48 before downscaling to avoid block artifacts).',
+        },
+        format: {
+          type: 'string',
+          enum: ['jpeg', 'webp', 'png'],
+          default: 'jpeg',
+          description: 'Output image format (default "jpeg").',
+        },
+        targetMaxBytes: {
+          type: 'integer',
+          minimum: 4096,
+          maximum: MAX_IMAGE_BYTES,
+          default: DEFAULT_IMAGE_TARGET_BYTES,
+          description: `Target max encoded binary size in bytes (default ${DEFAULT_IMAGE_TARGET_BYTES}; max ${MAX_BASE64_TEXT_TARGET_BYTES} for base64_text/both).`,
+        },
+        grid: {
+          type: 'object',
+          description: 'Optional storyboard grid cell crop (1-based index, left-to-right, top-to-bottom).',
+          properties: {
+            cols: { type: 'integer', minimum: 1, maximum: 6 },
+            rows: { type: 'integer', minimum: 1, maximum: 6 },
+            index: { type: 'integer', minimum: 1, maximum: 36 },
+          },
+          required: ['cols', 'rows', 'index'],
+          additionalProperties: false,
+        },
+        cropRatio: {
+          type: 'object',
+          description: 'Optional normalized crop box (0..1 ratios) to zoom into a specific region.',
+          properties: {
+            x: { type: 'number', minimum: 0, maximum: 1 },
+            y: { type: 'number', minimum: 0, maximum: 1 },
+            w: { type: 'number', exclusiveMinimum: 0, maximum: 1 },
+            h: { type: 'number', exclusiveMinimum: 0, maximum: 1 },
+          },
+          required: ['x', 'y', 'w', 'h'],
+          additionalProperties: false,
+        },
+      },
+      required: ['filePath'],
+      additionalProperties: false,
+    },
+    annotations: {
+      title: 'Read Optimized Image',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    handler: async (args) => {
+      const parsed = fsReadImageSchema.safeParse(args);
+      if (!parsed.success) return errorResult(formatZodError(parsed.error));
+
+      const { filePath, mode, maxWidth, quality, format, targetMaxBytes, grid, cropRatio } =
+        parsed.data;
+      try {
+        const realPath = guardWorkspacePath(runtime, filePath);
+        const processed = await processImageFile(realPath, {
+          maxWidth,
+          quality,
+          format,
+          targetMaxBytes,
+          ...(grid ? { grid } : {}),
+          ...(cropRatio ? { cropRatio } : {}),
+          ...(options.pythonBinary ? { pythonBinary: options.pythonBinary } : {}),
+        });
+
+        const dimText =
+          processed.originalWidth !== undefined &&
+          processed.originalHeight !== undefined &&
+          processed.outputWidth !== undefined &&
+          processed.outputHeight !== undefined
+            ? `${processed.originalWidth}x${processed.originalHeight} -> ${processed.outputWidth}x${processed.outputHeight}`
+            : 'dimensions=unknown';
+        const qText = processed.qualityUsed !== undefined ? `, q=${processed.qualityUsed}` : '';
+        const header = [
+          `File: ${realPath}`,
+          `Image: ${dimText} (${processed.mimeType}, ${processed.originalBytes}B -> ${processed.outputBytes}B, processor=${processed.processor}, cropped=${processed.cropped}${qText})`,
+        ].join('\n');
+
+        const content: McpContentBlock[] = [];
+        if (mode === 'base64_text' || mode === 'both') {
+          const textPayload = `${header}\ndata:${processed.mimeType};base64,${processed.base64}`;
+          const payloadBytes = Buffer.byteLength(textPayload, 'utf8');
+          if (payloadBytes > MAX_TEXT_OUTPUT_BYTES) {
+            return errorResult(
+              `Encoded image text payload (${payloadBytes} bytes) exceeds ${MAX_TEXT_OUTPUT_BYTES} byte limit; lower targetMaxBytes or maxWidth, or use mode="mcp_image".`,
+            );
+          }
+          content.push({ type: 'text', text: textPayload });
+        } else {
+          content.push({ type: 'text', text: header });
+        }
+
+        if (mode === 'mcp_image' || mode === 'both') {
+          content.push({
+            type: 'image',
+            data: processed.base64,
+            mimeType: processed.mimeType,
+          });
+        }
+
+        return { content };
+      } catch (error) {
+        return errorResult(error instanceof Error ? error.message : String(error));
+      }
+    },
+  };
+
   return [
     workspaceListTool,
     fsListTool,
     fsReadTool,
+    fsReadImageTool,
     fsBatchReadTool,
     fsSearchTool,
     fsEditTool,

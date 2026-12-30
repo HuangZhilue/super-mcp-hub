@@ -828,7 +828,7 @@ export class ToolRegistryService {
           '## Meta Tool Routing (exposeMode: meta)',
           '- Use `hub_discover_tools` to search available tools (when <= 8 tools match, `inputSchema` is included inline so no extra schema round-trip is needed) and view `workspaceRoots`.',
           '- Use `hub_get_tool_schema` when you need the schema of a tool not inlined from a larger discovery list.',
-          '- Prefer `hub_invoke_readonly` for all read-only tools (`readOnlyHint: true`, such as `workspace_list`, `fs_list`, `fs_read`, `fs_batch_read`, `fs_search`, `git_status`, `git_diff`, `skill_read`).',
+          '- Prefer `hub_invoke_readonly` for all read-only tools (`readOnlyHint: true`, such as `workspace_list`, `fs_list`, `fs_read`, `fs_read_image`, `fs_batch_read`, `fs_search`, `git_status`, `git_diff`, `skill_read`).',
           '- Use `hub_invoke_tool` for tools with side effects (such as `fs_edit`, `fs_write_new`, `git_checkpoint`, `git_commit`, `git_rollback`, `exec_start`, `exec_kill`).',
         ].join('\n'),
       );
